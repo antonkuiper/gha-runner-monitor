@@ -205,6 +205,23 @@ def gh_json(path):
         return None
 
 
+_repo_cache = {"list": [], "ts": 0.0}
+
+
+def get_repos():
+    """REPOS if given, else every non-archived repo in ORG (cached 10 min)."""
+    if REPOS or not ORG:
+        return REPOS
+    now = time.time()
+    if _repo_cache["list"] and now - _repo_cache["ts"] < 600:
+        return _repo_cache["list"]
+    data = gh_json(f"orgs/{ORG}/repos?per_page=100&type=all")
+    if isinstance(data, list):
+        _repo_cache["list"] = [r["full_name"] for r in data if not r.get("archived")]
+        _repo_cache["ts"] = now
+    return _repo_cache["list"]
+
+
 def get_runners():
     if not ORG:
         return {"online": 0, "busy": 0, "list": []}
@@ -238,6 +255,24 @@ def _parse_iso(s):
         return None
 
 
+def _pr_number(run):
+    """PR number for a run: the API link for PR runs, else parse the merge-queue branch."""
+    prs = run.get("pull_requests") or []
+    if prs and prs[0].get("number"):
+        return prs[0]["number"]
+    m = re.search(r"gh-readonly-queue/.+/pr-(\d+)-", run.get("head_branch") or "")
+    return int(m.group(1)) if m else None
+
+
+def _current_step(job):
+    """'7/12 Run tests' for the step now running, or ''."""
+    steps = job.get("steps") or []
+    for s in steps:
+        if s.get("status") == "in_progress":
+            return f"{s.get('number', '?')}/{len(steps)} {s.get('name', '')}"
+    return ""
+
+
 def get_runs():
     now = time.time()
     with _lock:
@@ -247,7 +282,7 @@ def get_runs():
     in_progress, per_hour = [], [0] * 24
     count = success = failure = 0
     minutes = 0.0
-    for repo in REPOS:
+    for repo in get_repos():
         path = f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}"
         data = gh_json(path)
         if not data or not isinstance(data.get("workflow_runs"), list):
@@ -259,6 +294,8 @@ def get_runs():
                 now_dt = datetime.now(timezone.utc)
                 short = repo.split("/")[-1]
                 run_id = run.get("id")
+                pr = _pr_number(run)
+                merging = run.get("event") == "merge_group"
                 # Expand into jobs so we can show WHERE each one runs: a run can
                 # be "in progress" while its remaining jobs sit on GitHub-hosted
                 # runners, which never touch your self-hosted slots.
@@ -275,14 +312,16 @@ def get_runs():
                         in_progress.append({"name": run.get("name", "?"), "job": j.get("name", ""),
                                             "repo": short, "status": j.get("status", status),
                                             "elapsed": el, "branch": run.get("head_branch", ""),
-                                            "home": home,
+                                            "home": home, "pr": pr, "merging": merging,
+                                            "step": _current_step(j), "full_repo": repo,
                                             "runner": j.get("runner_name") or ("hosted" if not home else "")})
                 else:
                     elapsed = int((now_dt - started).total_seconds()) if started else 0
                     in_progress.append({"name": run.get("name", "?"), "job": "",
                                         "repo": short, "status": status, "elapsed": elapsed,
                                         "branch": run.get("head_branch", ""),
-                                        "home": None, "runner": ""})
+                                        "home": None, "runner": "", "pr": pr,
+                                        "merging": merging, "step": "", "full_repo": repo})
             created = _parse_iso(run.get("created_at") or "")
             if created:
                 per_hour[created.hour] += 1
@@ -307,11 +346,15 @@ def get_runs():
 
 
 def collect():
+    runners, runs = get_runners(), get_runs()
+    # Attach the job (repo, PR, current step) to the slot executing it.
+    by_runner = {j["runner"]: j for j in runs["in_progress"] if j.get("home") and j.get("runner")}
+    runners = {**runners, "list": [{**r, "job": by_runner.get(r["name"])} for r in runners["list"]]}
     return {"ts": time.time(), "cpu": read_cpu(), "mem": read_mem(),
             "net": read_net(), "disk": read_disk(), "load": read_load(),
             "gpu": read_gpu(),
-            "runners": get_runners(), "runs": get_runs(),
-            "org": ORG, "repos": REPOS}
+            "runners": runners, "runs": runs,
+            "org": ORG, "repos": get_repos()}
 
 
 # ---- web --------------------------------------------------------------------
@@ -418,7 +461,7 @@ function drawSpark(data){
 
 async function tick(){
   let d;try{d=await (await fetch('/api/stats')).json();}catch(e){$('head').textContent='server unreachable';return;}
-  $('pool').textContent=d.org?('· '+d.org+' · '+d.repos.join(', ')):'· system monitor';
+  $('pool').textContent=d.org?('· '+d.org+' · '+(d.repos.length>3?d.repos.length+' repos':d.repos.join(', '))):'· system monitor';
   const rn=d.runners;
   const t0=new Date(d.ts*1000).toLocaleTimeString();
   $('head').textContent=d.org?(rn.busy+' of '+rn.online+' runners busy · '+t0)
@@ -428,7 +471,10 @@ async function tick(){
   $('slots').innerHTML=rn.list.map(s=>{
     const cls=s.busy?'bz':(s.status==='online'?'onl':'idle');
     const lbl=s.busy?'BUSY':(s.status==='online'?'idle':s.status);
-    return `<div class="slot ${cls}"><span class="dot"></span><b>${lbl}</b><div class="nm">${s.name}</div></div>`;}).join('')
+    const j=s.job;
+    const info=j?`<div class="nm" style="color:var(--fg)">${j.repo}${j.pr?` <a href="https://github.com/${j.full_repo}/pull/${j.pr}" target="_blank" rel="noopener" style="color:var(--accent)">#${j.pr}</a>`:''}${j.merging?' <b style="color:var(--busy)">merging</b>':''}<br>${j.job||j.name}${j.step?`<br>▸ ${j.step}`:''}</div>`
+      :(s.busy?'<div class="nm">job not in tracked repos</div>':'');
+    return `<div class="slot ${cls}"><span class="dot"></span><b>${lbl}</b>${info}<div class="nm">${s.name}</div></div>`;}).join('')
     || '<div class="sub">'+(d.org?'no runners registered':'set ORG + REPOS env to track runners')+'</div>';
   $('runnerfoot').textContent=(d.org&&!rn.online)?'(cannot reach gh api — check `gh auth status`)':'';
   // today
@@ -438,17 +484,26 @@ async function tick(){
   drawSpark(d.runs.per_hour);
   // running
   const ip=d.runs.in_progress;
-  $('running').innerHTML=ip.length?ip.map(j=>{
+  const hosted=ip.filter(j=>j.home===false), mine=ip.filter(j=>j.home!==false);
+  const prLink=j=>j.pr?`<a href="https://github.com/${j.full_repo}/pull/${j.pr}" target="_blank" rel="noopener" style="color:var(--accent)">#${j.pr}</a>`:'';
+  const hostedHtml=hosted.length?`<div class="t" style="margin-top:10px">☁ ${hosted.length} GitHub-hosted (no slot used)</div>`
+    +hosted.slice(0,6).map(j=>`<div class="t" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${j.repo} ${prLink(j)} · ${j.job||j.name} · ${dur(j.elapsed)}</div>`).join('')
+    +(hosted.length>6?`<div class="t">+${hosted.length-6} more</div>`:''):'';
+  $('running').innerHTML=(mine.length?mine.map(j=>{
     const loc = j.home===true
       ? `<span style="color:var(--ok)">● ${j.runner||'home'}</span>`
       : j.home===false
         ? `<span style="color:var(--dim)">☁ ${j.runner||'hosted'}</span>` : '';
-    const jn = j.job ? (' · '+j.job) : '';
+    const pr = j.pr ? `<a href="https://github.com/${j.full_repo}/pull/${j.pr}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:700">#${j.pr}</a>` : '<span class="t">(no PR)</span>';
+    const mg = j.merging ? ' <b style="color:var(--busy)">merging</b>' : '';
+    const step = j.step ? `<div class="t">▸ ${j.step}</div>` : '';
     const bc = j.home===true ? 'var(--ok)' : j.home===false ? 'var(--dim)' : 'var(--busy)';
-    return `<div class="job pulse" style="border-left-color:${bc}">
-       <b>${j.repo}</b> · ${j.name}${jn} <span class="t">${j.branch}</span>
-       <div class="t">${j.status} · ${dur(j.elapsed)}${loc?(' · '+loc):''}</div></div>`;}).join('')
-    :'<div class="sub">idle — nothing building</div>';
+    const br = j.branch.length>40 ? j.branch.slice(0,40)+'…' : j.branch;
+    return `<div class="job" style="border-left-color:${bc}">
+       <b>${j.repo}</b> ${pr}${mg} · ${j.job||j.name}
+       <div class="t">${j.name} · ${br}</div>
+       <div class="t">${j.status} · ${dur(j.elapsed)}${loc?(' · '+loc):''}</div>${step}</div>`;}).join('')
+    :'<div class="sub">no jobs on your runners</div>')+hostedHtml;
   // cpu
   $('cpupct').textContent=d.cpu.overall.toFixed(0)+'%';
   $('cpupct').style.color=col(d.cpu.overall);

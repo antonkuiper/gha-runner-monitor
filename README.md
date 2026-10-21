@@ -46,7 +46,7 @@ All configuration is via environment variables:
 | `PORT` | `8787` | Port to serve on |
 | `HOST` | `127.0.0.1` | Bind address (keep it local unless you know what you're doing) |
 | `ORG` | *(unset)* | GitHub org whose self-hosted runners to show |
-| `REPOS` | *(unset)* | Comma-separated `owner/repo` list to count jobs for |
+| `REPOS` | *(unset)* | Comma-separated `owner/repo` list to count jobs for; if unset, all non-archived repos in `ORG` are tracked |
 | `RUNNERS_TTL` | `15` | Seconds between runner-status polls |
 | `RUNS_TTL` | `45` | Seconds between workflow-run polls |
 
