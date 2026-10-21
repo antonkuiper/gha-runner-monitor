@@ -31,8 +31,9 @@ PORT = int(os.environ.get("PORT", "8787"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 ORG = os.environ.get("ORG", "").strip()
 REPOS = [r.strip() for r in os.environ.get("REPOS", "").split(",") if r.strip()]
-RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "15"))   # seconds between runner polls
-RUNS_TTL = float(os.environ.get("RUNS_TTL", "45"))         # seconds between run polls
+RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "30"))   # seconds between runner polls
+RUNS_TTL = float(os.environ.get("RUNS_TTL", "60"))         # seconds between polls of repos with live runs
+FULL_TTL = float(os.environ.get("FULL_TTL", "600"))       # seconds between sweeps of ALL repos
 # minutes a job would cost on GitHub-hosted runners is just its wall-clock here.
 
 # ---- shared state -----------------------------------------------------------
@@ -40,6 +41,8 @@ _lock = threading.Lock()
 _prev_cpu = {}          # cpu name -> (total, idle)
 _prev_net = None        # (ts, rx_bytes, tx_bytes)
 _prev_disk = None       # (ts, read_sectors, write_sectors)
+_scan = {"repos": {}, "full_ts": 0.0}   # per-repo scan results
+_rate = {"left": 5000, "ts": 0.0}
 _gh_cache = {"runners": None, "runners_ts": 0.0, "runs": None, "runs_ts": 0.0}
 
 
@@ -273,72 +276,105 @@ def _current_step(job):
     return ""
 
 
+def _scan_repo(repo):
+    """Today's runs for one repo: live jobs plus counters. Costs 1 + (active runs) calls."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    in_progress, per_hour = [], [0] * 24
+    count = success = failure = 0
+    minutes = 0.0
+    data = gh_json(f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}")
+    if not data or not isinstance(data.get("workflow_runs"), list):
+        return None
+    for run in data["workflow_runs"]:
+        status = run.get("status")
+        started = _parse_iso(run.get("run_started_at") or run.get("created_at") or "")
+        if status in ("in_progress", "queued"):
+            now_dt = datetime.now(timezone.utc)
+            short = repo.split("/")[-1]
+            run_id = run.get("id")
+            pr = _pr_number(run)
+            merging = run.get("event") == "merge_group"
+            # Expand into jobs so we can show WHERE each one runs: a run can
+            # be "in progress" while its remaining jobs sit on GitHub-hosted
+            # runners, which never touch your self-hosted slots.
+            jobs_data = gh_json(
+                f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50") if run_id else None
+            active = [j for j in (jobs_data or {}).get("jobs", [])
+                      if j.get("status") in ("in_progress", "queued")]
+            if active:
+                for j in active:
+                    st = _parse_iso(j.get("started_at") or "")
+                    el = int((now_dt - st).total_seconds()) if st else 0
+                    labels = j.get("labels", []) or []
+                    home = ("self-hosted" in labels) or (j.get("runner_group_name") == "home")
+                    in_progress.append({"name": run.get("name", "?"), "job": j.get("name", ""),
+                                        "repo": short, "status": j.get("status", status),
+                                        "elapsed": el, "branch": run.get("head_branch", ""),
+                                        "home": home, "pr": pr, "merging": merging,
+                                        "step": _current_step(j), "full_repo": repo,
+                                        "runner": j.get("runner_name") or ("hosted" if not home else "")})
+            else:
+                elapsed = int((now_dt - started).total_seconds()) if started else 0
+                in_progress.append({"name": run.get("name", "?"), "job": "",
+                                    "repo": short, "status": status, "elapsed": elapsed,
+                                    "branch": run.get("head_branch", ""),
+                                    "home": None, "runner": "", "pr": pr,
+                                    "merging": merging, "step": "", "full_repo": repo})
+        created = _parse_iso(run.get("created_at") or "")
+        if created:
+            per_hour[created.hour] += 1
+        if status == "completed":
+            count += 1
+            concl = run.get("conclusion")
+            if concl == "success":
+                success += 1
+            elif concl in ("failure", "timed_out", "cancelled"):
+                failure += 1
+            updated = _parse_iso(run.get("updated_at") or "")
+            if started and updated and updated > started:
+                minutes += (updated - started).total_seconds() / 60.0
+    return {"in_progress": in_progress, "per_hour": per_hour, "count": count,
+            "success": success, "failure": failure, "minutes": minutes,
+            "active": bool(in_progress)}
+
+
+def _budget_low():
+    """True when the core API quota is nearly spent (the rate_limit call is free)."""
+    now = time.time()
+    if now - _rate["ts"] > 60:
+        try:
+            _rate["left"] = int(_run(["gh", "api", "rate_limit", "--jq", ".resources.core.remaining"]) or 5000)
+        except ValueError:
+            _rate["left"] = 5000
+        _rate["ts"] = now
+    return _rate["left"] < 400
+
+
 def get_runs():
     now = time.time()
     with _lock:
         if _gh_cache["runs"] and now - _gh_cache["runs_ts"] < RUNS_TTL:
             return _gh_cache["runs"]
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    in_progress, per_hour = [], [0] * 24
-    count = success = failure = 0
-    minutes = 0.0
-    for repo in get_repos():
-        path = f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}"
-        data = gh_json(path)
-        if not data or not isinstance(data.get("workflow_runs"), list):
-            continue
-        for run in data["workflow_runs"]:
-            status = run.get("status")
-            started = _parse_iso(run.get("run_started_at") or run.get("created_at") or "")
-            if status in ("in_progress", "queued"):
-                now_dt = datetime.now(timezone.utc)
-                short = repo.split("/")[-1]
-                run_id = run.get("id")
-                pr = _pr_number(run)
-                merging = run.get("event") == "merge_group"
-                # Expand into jobs so we can show WHERE each one runs: a run can
-                # be "in progress" while its remaining jobs sit on GitHub-hosted
-                # runners, which never touch your self-hosted slots.
-                jobs_data = gh_json(
-                    f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50") if run_id else None
-                active = [j for j in (jobs_data or {}).get("jobs", [])
-                          if j.get("status") in ("in_progress", "queued")]
-                if active:
-                    for j in active:
-                        st = _parse_iso(j.get("started_at") or "")
-                        el = int((now_dt - st).total_seconds()) if st else 0
-                        labels = j.get("labels", []) or []
-                        home = ("self-hosted" in labels) or (j.get("runner_group_name") == "home")
-                        in_progress.append({"name": run.get("name", "?"), "job": j.get("name", ""),
-                                            "repo": short, "status": j.get("status", status),
-                                            "elapsed": el, "branch": run.get("head_branch", ""),
-                                            "home": home, "pr": pr, "merging": merging,
-                                            "step": _current_step(j), "full_repo": repo,
-                                            "runner": j.get("runner_name") or ("hosted" if not home else "")})
-                else:
-                    elapsed = int((now_dt - started).total_seconds()) if started else 0
-                    in_progress.append({"name": run.get("name", "?"), "job": "",
-                                        "repo": short, "status": status, "elapsed": elapsed,
-                                        "branch": run.get("head_branch", ""),
-                                        "home": None, "runner": "", "pr": pr,
-                                        "merging": merging, "step": "", "full_repo": repo})
-            created = _parse_iso(run.get("created_at") or "")
-            if created:
-                per_hour[created.hour] += 1
-            if status == "completed":
-                count += 1
-                concl = run.get("conclusion")
-                if concl == "success":
-                    success += 1
-                elif concl in ("failure", "timed_out", "cancelled"):
-                    failure += 1
-                updated = _parse_iso(run.get("updated_at") or "")
-                if started and updated and updated > started:
-                    minutes += (updated - started).total_seconds() / 60.0
-    in_progress.sort(key=lambda x: -x["elapsed"])
+    # Full sweep of every repo is slow-cadence; between sweeps only repos that
+    # had live runs are re-checked, which keeps us well under the 5000/h quota.
+    full = now - _scan["full_ts"] >= FULL_TTL
+    if _budget_low() and _gh_cache["runs"]:
+        full = False
+    repos = get_repos() if full else [r for r, st in _scan["repos"].items() if st["active"]]
+    for repo in repos:
+        st = _scan_repo(repo)
+        if st is not None:
+            _scan["repos"][repo] = st
+    if full:
+        _scan["full_ts"] = now
+    states = [_scan["repos"][r] for r in get_repos() if r in _scan["repos"]]
+    in_progress = sorted((j for st in states for j in st["in_progress"]), key=lambda x: -x["elapsed"])
+    per_hour = [sum(st["per_hour"][h] for st in states) for h in range(24)]
     result = {"in_progress": in_progress, "per_hour": per_hour,
-              "today": {"count": count, "success": success, "failure": failure,
-                        "minutes": round(minutes, 1)}}
+              "today": {"count": sum(st["count"] for st in states),
+                        "success": sum(st["success"] for st in states),
+                        "failure": sum(st["failure"] for st in states),
+                        "minutes": round(sum(st["minutes"] for st in states), 1)}}
     with _lock:
         _gh_cache["runs"] = result
         _gh_cache["runs_ts"] = now
