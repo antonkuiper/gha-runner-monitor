@@ -4,5 +4,7 @@
   {"name": "Auth", "group": "Production", "url": "https://auth.amfelt.com/"},
   {"name": "Website", "group": "Production", "url": "https://www.amfelt.com/", "expect": [200, 401]},
   {"name": "Portal", "group": "Production", "url": "https://portal.amfelt.com/"},
+  {"name": "API", "group": "Acceptance", "url": "https://acc-api.amfelt.com/healthz"},
+  {"name": "App", "group": "Acceptance", "url": "https://acc-app.amfelt.com/"},
   {"name": "Auth", "group": "Acceptance", "url": "https://acc-auth.amfelt.com/"}
 ]
