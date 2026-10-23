@@ -13,6 +13,9 @@ Usage:
   python3 dashboard.py                       # system + GPU monitor on :8787
   ORG=my-org REPOS="my-org/repo-a,my-org/repo-b" python3 dashboard.py
 
+Health blocks: list URLs to probe in checks.json (see README); edits are
+picked up without a restart.
+
 Without ORG/REPOS it runs as a pure system/GPU monitor; set them to light up
 the runner-slot and job panels (requires the `gh` CLI, authenticated).
 Open http://localhost:8787 in a browser. Ctrl-C to stop.
@@ -20,9 +23,13 @@ Open http://localhost:8787 in a browser. Ctrl-C to stop.
 import json
 import os
 import re
+import ssl
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -33,6 +40,7 @@ ORG = os.environ.get("ORG", "").strip()
 REPOS = [r.strip() for r in os.environ.get("REPOS", "").split(",") if r.strip()]
 RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "10"))   # seconds between runner polls
 RUNS_TTL = float(os.environ.get("RUNS_TTL", "60"))         # seconds between polls of repos with live runs
+CHECKS_FILE = os.environ.get("CHECKS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "checks.json"))
 FULL_TTL = float(os.environ.get("FULL_TTL", "600"))       # seconds between sweeps of ALL repos
 # minutes a job would cost on GitHub-hosted runners is just its wall-clock here.
 
@@ -426,7 +434,103 @@ def collect():
                         "disk": read_disk(), "load": read_load(), "gpu": read_gpu()}
         _sys["ts"] = now
     return {"ts": now, **_sys["data"], "runners": runners, "runs": runs,
-            "unmatched": sorted(missing), "org": ORG, "repos": get_repos()}
+            "unmatched": sorted(missing), "health": get_health(), "org": ORG, "repos": get_repos()}
+
+
+# ---- health checks ----------------------------------------------------------
+# checks.json is a list of {name, url, group?, expect?, contains?, timeout?,
+# interval?, fails?}. A check is "down" after `fails` consecutive failures so a
+# single dropped request does not flap the block. The file is re-read when it
+# changes. Probing runs on its own thread: never on a page request, no GitHub quota.
+_health = {"cfg": [], "mtime": None, "state": {}}
+
+
+def _load_checks():
+    try:
+        mt = os.stat(CHECKS_FILE).st_mtime
+    except OSError:
+        _health["cfg"], _health["mtime"] = [], None
+        return
+    if mt == _health["mtime"]:
+        return
+    try:
+        with open(CHECKS_FILE) as fh:
+            raw = json.load(fh)
+        cfg = [c for c in raw if isinstance(c, dict) and str(c.get("url", "")).startswith(("http://", "https://"))]
+    except (OSError, ValueError):
+        return                                   # keep the last good config
+    _health["cfg"], _health["mtime"] = cfg, mt
+    keep = {_check_id(c) for c in cfg}
+    for k in list(_health["state"]):
+        if k not in keep:
+            del _health["state"][k]
+
+
+def _check_id(c):
+    return f'{c.get("group", "")}|{c.get("name", c["url"])}|{c["url"]}'
+
+
+def _probe(c):
+    """One request -> (ok, http_code, ms, error)."""
+    expect = c.get("expect")
+    expect = [expect] if isinstance(expect, int) else expect
+    t0 = time.time()
+    req = urllib.request.Request(c["url"], headers={"User-Agent": "gha-runner-monitor/health"})
+    code, body, err = None, "", ""
+    try:
+        with urllib.request.urlopen(req, timeout=float(c.get("timeout", 5)),
+                                    context=ssl.create_default_context()) as r:
+            code = r.status
+            if c.get("contains"):
+                body = r.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        code = e.code
+        if c.get("contains"):
+            body = e.read(65536).decode("utf-8", "replace")
+    except Exception as e:                       # DNS, refused, TLS, timeout
+        err = str(getattr(e, "reason", e))[:80] or type(e).__name__
+    ms = int((time.time() - t0) * 1000)
+    if code is None:
+        return False, None, ms, err or "unreachable"
+    ok = code in expect if expect else 200 <= code < 400
+    if ok and c.get("contains") and c["contains"] not in body:
+        return False, code, ms, f'missing "{c["contains"]}"'
+    return ok, code, ms, "" if ok else f"HTTP {code}"
+
+
+def _run_check(c):
+    ok, code, ms, err = _probe(c)
+    now = time.time()
+    st = _health["state"].setdefault(_check_id(c), {"status": "pending", "since": now, "fails": 0})
+    st["fails"] = 0 if ok else st["fails"] + 1
+    new = "up" if ok else ("down" if st["fails"] >= int(c.get("fails", 2)) else st["status"])
+    if new == "pending":
+        new = "degraded"                         # failed once, not yet confirmed
+    if new != st["status"]:
+        st["since"] = now
+    st.update(status=new, code=code, ms=ms, error=err, checked=now)
+
+
+def _health_loop():
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while True:
+            _load_checks()
+            now = time.time()
+            due = [c for c in _health["cfg"]
+                   if now - _health["state"].get(_check_id(c), {}).get("checked", 0) >= float(c.get("interval", 30))]
+            list(pool.map(_run_check, due))
+            time.sleep(1)
+
+
+def get_health():
+    out = []
+    for c in _health["cfg"]:
+        st = _health["state"].get(_check_id(c))
+        out.append({"name": c.get("name", c["url"]), "group": c.get("group", ""), "url": c["url"],
+                    "status": st["status"] if st else "pending", "code": st and st.get("code"),
+                    "ms": st and st.get("ms"), "error": st and st.get("error"),
+                    "since": st and st["since"], "checked": st and st.get("checked")})
+    return out
 
 
 # ---- web --------------------------------------------------------------------
@@ -462,6 +566,11 @@ PAGE = r"""<!doctype html>
   .slot .nm{font-size:11px;color:var(--dim);word-break:break-all;margin-top:4px}
   .job{border-left:3px solid var(--busy);padding:4px 0 4px 8px;margin:6px 0}
   .job .t{font-size:11px;color:var(--dim)}
+  .hgroup{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:1px;margin:10px 0 6px}
+  .hblocks{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
+  .hb{border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:7px;padding:8px}
+  .hb.up{border-left-color:var(--ok)} .hb.down{border-left-color:var(--bad)} .hb.degraded{border-left-color:var(--busy)}
+  .hb .t{font-size:11px;color:var(--dim)} .hb b.up{color:var(--ok)} .hb b.down{color:var(--bad)} .hb b.degraded{color:var(--busy)}
   .stat{display:flex;gap:16px;flex-wrap:wrap}
   .stat .k{color:var(--dim);font-size:11px;text-transform:uppercase}
   .stat .v{font-size:22px;font-weight:700}
@@ -494,6 +603,8 @@ PAGE = r"""<!doctype html>
       <div id="running"><div class="sub">idle — nothing building</div></div>
       <div class="foot"><span style="color:var(--ok)">●</span> home runner &nbsp; ☁ GitHub-hosted (doesn't use your slots)</div></div>
 
+    <div class="panel" id="healthpanel" style="display:none"><h2>Health <span id="healthcount"></span></h2>
+      <div id="health"></div></div>
     <div class="panel"><h2>CPU</h2>
       <div class="row"><span>overall</span><span class="big" id="cpupct">–</span></div>
       <div class="cores" id="cores"></div></div>
@@ -549,6 +660,19 @@ async function tick(){
     return `<div class="slot ${cls}"><span class="dot"></span><b>${lbl}</b>${info}<div class="nm">${s.name}</div></div>`;}).join('')
     || '<div class="sub">'+(d.org?'no runners registered':'set ORG + REPOS env to track runners')+'</div>';
   $('runnerfoot').textContent=(d.org&&!rn.online)?'(cannot reach gh api — check `gh auth status`)':'';
+  // health
+  const hs=d.health||[];
+  $('healthpanel').style.display=hs.length?'':'none';
+  if(hs.length){
+    const up=hs.filter(h=>h.status==='up').length;
+    $('healthcount').textContent='('+up+'/'+hs.length+' up)';
+    const groups={};hs.forEach(h=>(groups[h.group]=groups[h.group]||[]).push(h));
+    const lbl={up:'UP',down:'DOWN',degraded:'FAILING',pending:'…'};
+    $('health').innerHTML=Object.keys(groups).map(g=>`${g?`<div class="hgroup">${g}</div>`:''}<div class="hblocks">`
+      +groups[g].map(h=>`<div class="hb ${h.status}" title="${h.url}"><b class="${h.status}">${lbl[h.status]||h.status}</b> ${h.name}
+        <div class="t">${h.status==='up'?(h.ms+' ms · '+h.code):(h.error||'checking')}</div>
+        <div class="t">${h.since&&h.status!=='pending'?(h.status==='up'?'up ':'down ')+dur(Math.floor(Date.now()/1000-h.since)):''}</div></div>`).join('')
+      +'</div>').join('');}
   // today
   const t=d.runs.today;
   $('jobs').textContent=t.count;$('ok').textContent=t.success;$('fail').textContent=t.failure;
@@ -640,6 +764,7 @@ def main():
     read_cpu()
     read_net()
     read_disk()
+    threading.Thread(target=_health_loop, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Home-runner dashboard: http://{HOST}:{PORT}  (org={ORG} repos={','.join(REPOS)})")
     print("Ctrl-C to stop.")

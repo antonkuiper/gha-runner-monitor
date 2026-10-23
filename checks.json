@@ -1,0 +1,4 @@
+[
+  {"name": "API", "group": "Production", "url": "https://api.amfelt.com/healthz"},
+  {"name": "API", "group": "Acceptance", "url": "https://acc-api.infusal.io/healthz"}
+]

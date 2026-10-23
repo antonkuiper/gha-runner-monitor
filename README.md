@@ -85,6 +85,30 @@ systemctl --user enable --now gha-runner-monitor
 
 A ready-to-edit copy lives at [`contrib/gha-runner-monitor.service`](contrib/gha-runner-monitor.service).
 
+## Health blocks
+
+List URLs to probe in `checks.json` (next to `dashboard.py`, or set `CHECKS_FILE`). Each entry becomes a
+block in the **Health** panel, grouped by `group`. Edits are picked up within a second, no restart needed.
+
+```json
+[
+  {"name": "API", "group": "Production", "url": "https://api.amfelt.com/healthz"},
+  {"name": "Site", "group": "Production", "url": "https://amfelt.com/", "expect": [200, 401]}
+]
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url` | *(required)* | `http(s)://` URL to GET |
+| `name`, `group` | url, none | label and section heading |
+| `expect` | any 2xx/3xx | status code or list of codes that count as up |
+| `contains` | *(none)* | text that must appear in the first 64 KB of the body |
+| `timeout` | `5` | seconds |
+| `interval` | `30` | seconds between probes |
+| `fails` | `2` | consecutive failures before a block turns DOWN (one failure shows FAILING) |
+
+Probes run on a background thread, from this machine, and cost no GitHub API quota.
+
 ## Security notes
 
 - Binds to `127.0.0.1` by default — it is not exposed to your network.
