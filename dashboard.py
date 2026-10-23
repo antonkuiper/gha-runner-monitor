@@ -31,7 +31,7 @@ PORT = int(os.environ.get("PORT", "8787"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 ORG = os.environ.get("ORG", "").strip()
 REPOS = [r.strip() for r in os.environ.get("REPOS", "").split(",") if r.strip()]
-RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "30"))   # seconds between runner polls
+RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "10"))   # seconds between runner polls
 RUNS_TTL = float(os.environ.get("RUNS_TTL", "60"))         # seconds between polls of repos with live runs
 FULL_TTL = float(os.environ.get("FULL_TTL", "600"))       # seconds between sweeps of ALL repos
 # minutes a job would cost on GitHub-hosted runners is just its wall-clock here.
@@ -309,7 +309,8 @@ def _scan_repo(repo):
                     home = ("self-hosted" in labels) or (j.get("runner_group_name") == "home")
                     in_progress.append({"name": run.get("name", "?"), "job": j.get("name", ""),
                                         "repo": short, "status": j.get("status", status),
-                                        "elapsed": el, "branch": run.get("head_branch", ""),
+                                        "elapsed": el, "since": st.timestamp() if st else None,
+                                        "branch": run.get("head_branch", ""),
                                         "home": home, "pr": pr, "merging": merging,
                                         "step": _current_step(j), "full_repo": repo,
                                         "runner": j.get("runner_name") or ("hosted" if not home else "")})
@@ -317,6 +318,7 @@ def _scan_repo(repo):
                 elapsed = int((now_dt - started).total_seconds()) if started else 0
                 in_progress.append({"name": run.get("name", "?"), "job": "",
                                     "repo": short, "status": status, "elapsed": elapsed,
+                                    "since": started.timestamp() if started else None,
                                     "branch": run.get("head_branch", ""),
                                     "home": None, "runner": "", "pr": pr,
                                     "merging": merging, "step": "", "full_repo": repo})
@@ -350,14 +352,14 @@ def _budget_low():
     return _rate["left"] < 400
 
 
-def get_runs():
+def get_runs(force_full=False):
     now = time.time()
     with _lock:
-        if _gh_cache["runs"] and now - _gh_cache["runs_ts"] < RUNS_TTL:
+        if not force_full and _gh_cache["runs"] and now - _gh_cache["runs_ts"] < RUNS_TTL:
             return _gh_cache["runs"]
     # Full sweep of every repo is slow-cadence; between sweeps only repos that
     # had live runs are re-checked, which keeps us well under the 5000/h quota.
-    full = now - _scan["full_ts"] >= FULL_TTL
+    full = force_full or now - _scan["full_ts"] >= FULL_TTL
     if _budget_low() and _gh_cache["runs"]:
         full = False
     repos = get_repos() if full else [r for r, st in _scan["repos"].items() if st["active"]]
@@ -381,16 +383,50 @@ def get_runs():
     return result
 
 
+_sys = {"ts": 0.0, "data": None}
+_forced = set()   # busy slots we already did an on-demand sweep for
+
+
+def _align(runners, runs):
+    """Make the slot list and the job list describe the same moment.
+
+    The runner list is the truth for which slots are busy; jobs come from a
+    slower scan. Returns (runners with their job attached, jobs to display,
+    busy slots that no job could be found for)."""
+    now = time.time()
+    busy = {r["name"] for r in runners["list"] if r["busy"]}
+    jobs = []
+    for j in runs["in_progress"]:
+        # A home job whose slot is idle has just finished: scan data is stale.
+        if j.get("home") and j.get("runner") and j["status"] == "in_progress" and j["runner"] not in busy:
+            continue
+        since = j.get("since")
+        jobs.append({**j, "elapsed": int(now - since) if since else j["elapsed"]})
+    by_runner = {j["runner"]: j for j in jobs if j.get("home") and j.get("runner")}
+    lst = [{**r, "job": by_runner.get(r["name"])} for r in runners["list"]]
+    missing = {r["name"] for r in lst if r["busy"] and not r["job"]}
+    return {**runners, "list": lst}, jobs, missing
+
+
 def collect():
     runners, runs = get_runners(), get_runs()
-    # Attach the job (repo, PR, current step) to the slot executing it.
-    by_runner = {j["runner"]: j for j in runs["in_progress"] if j.get("home") and j.get("runner")}
-    runners = {**runners, "list": [{**r, "job": by_runner.get(r["name"])} for r in runners["list"]]}
-    return {"ts": time.time(), "cpu": read_cpu(), "mem": read_mem(),
-            "net": read_net(), "disk": read_disk(), "load": read_load(),
-            "gpu": read_gpu(),
-            "runners": runners, "runs": runs,
-            "org": ORG, "repos": get_repos()}
+    runners, jobs, missing = _align(runners, runs)
+    busy = {r["name"] for r in runners["list"] if r["busy"]}
+    _forced.intersection_update(busy)           # slot went idle: allow a future retry
+    if missing - _forced:
+        # A slot is busy but its job is not in our scan (new job in a repo we
+        # consider quiet): sweep every repo once now instead of waiting.
+        _forced.update(missing)
+        runs = get_runs(force_full=True)
+        runners, jobs, missing = _align(get_runners(), runs)
+    runs = {**runs, "in_progress": jobs}
+    now = time.time()
+    if _sys["data"] is None or now - _sys["ts"] >= 1.0:   # >=1s between samples keeps rate deltas stable with several tabs
+        _sys["data"] = {"cpu": read_cpu(), "mem": read_mem(), "net": read_net(),
+                        "disk": read_disk(), "load": read_load(), "gpu": read_gpu()}
+        _sys["ts"] = now
+    return {"ts": now, **_sys["data"], "runners": runners, "runs": runs,
+            "unmatched": sorted(missing), "org": ORG, "repos": get_repos()}
 
 
 # ---- web --------------------------------------------------------------------
