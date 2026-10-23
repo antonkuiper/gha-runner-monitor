@@ -1,4 +1,11 @@
 [
-  {"name": "API", "group": "Production", "url": "https://api.amfelt.com/healthz"},
-  {"name": "API", "group": "Acceptance", "url": "https://acc-api.infusal.io/healthz"}
+  {"name": "API",    "group": "Production", "url": "https://api.amfelt.com/healthz"},
+  {"name": "App",    "group": "Production", "url": "https://app.amfelt.com/"},
+  {"name": "Auth",   "group": "Production", "url": "https://auth.amfelt.com/"},
+  {"name": "Website", "group": "Production", "url": "https://www.amfelt.com/", "expect": [200, 401]},
+  {"name": "Portal", "group": "Production", "url": "https://portal.amfelt.com/"},
+
+  {"name": "API",  "group": "Acceptance", "url": "https://acc-api.infusal.io/healthz"},
+  {"name": "App",  "group": "Acceptance", "url": "https://acc-app.infusal.io/"},
+  {"name": "Auth", "group": "Acceptance", "url": "https://acc-auth.infusal.io/"}
 ]
