@@ -8,23 +8,32 @@ Data sources, all without sudo:
   - CPU / memory / network : /proc/stat, /proc/meminfo, /proc/net/dev
   - GPU                    : nvidia-smi (if present)
   - Runner slots & jobs    : gh api (cached, slow cadence to spare the budget)
+  - Cloud minutes & spend  : gh api org billing usage (cached, default every 5 min)
 
 Usage:
   python3 dashboard.py                       # system + GPU monitor on :8787
   ORG=my-org REPOS="my-org/repo-a,my-org/repo-b" python3 dashboard.py
 
 Health blocks: list URLs to probe in checks.json (see README); edits are
-picked up without a restart.
+picked up without a restart. Checks with "page": true alert through
+Pushover once down (after their own `fails` threshold), re-alert every
+ALERT_REALERT_SECONDS while down, and send a recovery note; credentials
+come from PUSHOVER_DIR (app-token, user-key). Test with:
+
+  python3 dashboard.py --test-alert
 
 Without ORG/REPOS it runs as a pure system/GPU monitor; set them to light up
 the runner-slot and job panels (requires the `gh` CLI, authenticated).
 Open http://localhost:8787 in a browser. Ctrl-C to stop.
 """
+import calendar
 import json
 import os
+import queue
 import re
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -42,6 +51,16 @@ RUNNERS_TTL = float(os.environ.get("RUNNERS_TTL", "10"))   # seconds between run
 RUNS_TTL = float(os.environ.get("RUNS_TTL", "60"))         # seconds between polls of repos with live runs
 CHECKS_FILE = os.environ.get("CHECKS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "checks.json"))
 FULL_TTL = float(os.environ.get("FULL_TTL", "600"))       # seconds between sweeps of ALL repos
+BILLING_TTL = float(os.environ.get("BILLING_TTL", "300"))  # seconds between cloud-billing polls
+BUDGET_MINUTES = int(os.environ.get("BUDGET_MINUTES", "50000"))  # included plan minutes per month
+BILLING_HISTORY = os.environ.get("BILLING_HISTORY", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "billing-history.json"))
+PUSHOVER_DIR = os.environ.get("PUSHOVER_DIR",
+                              os.path.join(os.path.dirname(os.path.abspath(__file__)), "pushover"))
+ALERT_LABEL = os.environ.get("ALERT_LABEL", "anton-kvm")
+ALERT_REALERT_SECONDS = float(os.environ.get("ALERT_REALERT_SECONDS", 6 * 3600))
+PUSHOVER_TIMEOUT = 10
+PUSHOVER_LIMIT = 1024           # Pushover's message limit, in characters
 # minutes a job would cost on GitHub-hosted runners is just its wall-clock here.
 
 # ---- shared state -----------------------------------------------------------
@@ -284,12 +303,67 @@ def _current_step(job):
     return ""
 
 
+_minute_cache = {"day": "", "runs": {}}   # run id -> (home_min, hosted_min) | None, per UTC day
+_attr_queue = queue.Queue()               # (repo, run_id) waiting for job-level attribution
+_attr_pending = set()                     # run ids in the queue, so scans don't re-add them
+
+
+def _attributed_minutes(run_id):
+    """Cached home/hosted split for a completed run; (0, 0) while it is still pending."""
+    if run_id is None:
+        return 0.0, 0.0
+    return _minute_cache["runs"].get(run_id) or (0.0, 0.0)
+
+
+def _fetch_job_minutes(repo, run_id):
+    """One jobs call per run per day; on failure the run is marked un-attributed
+    so neither side is inflated by a guess."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _minute_cache["day"] != day:
+        _minute_cache.update(day=day, runs={})
+        _attr_pending.clear()
+    data = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+    home = hosted = 0.0
+    ok = isinstance(data, dict)
+    if ok:
+        for j in data.get("jobs", []):
+            if j.get("status") != "completed":
+                continue
+            started_j = _parse_iso(j.get("started_at") or "")
+            done_j = _parse_iso(j.get("completed_at") or "")
+            if not started_j or not done_j or done_j <= started_j:
+                continue
+            mins = (done_j - started_j).total_seconds() / 60.0
+            labels = j.get("labels", []) or []
+            if "self-hosted" in labels or j.get("runner_group_name") == "home":
+                home += mins
+            else:
+                hosted += mins
+    _minute_cache["runs"][run_id] = (home, hosted) if ok else None
+    _attr_pending.discard(run_id)
+
+
+def _attribute_loop():
+    """Drain the attribution queue off the scan path: page loads never wait on it."""
+    while True:
+        repo, run_id = _attr_queue.get()
+        try:
+            if _budget_low():
+                _attr_pending.discard(run_id)   # let a later scan re-queue it
+            else:
+                _fetch_job_minutes(repo, run_id)
+        except Exception:
+            _attr_pending.discard(run_id)
+        finally:
+            _attr_queue.task_done()
+
+
 def _scan_repo(repo):
     """Today's runs for one repo: live jobs plus counters. Costs 1 + (active runs) calls."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     in_progress, per_hour = [], [0] * 24
     count = success = failure = 0
-    minutes = 0.0
+    minutes = home_minutes = hosted_minutes = 0.0
     data = gh_json(f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}")
     if not data or not isinstance(data.get("workflow_runs"), list):
         return None
@@ -343,8 +417,16 @@ def _scan_repo(repo):
             updated = _parse_iso(run.get("updated_at") or "")
             if started and updated and updated > started:
                 minutes += (updated - started).total_seconds() / 60.0
+                rid = run.get("id")
+                if rid is not None and rid not in _minute_cache["runs"] and rid not in _attr_pending:
+                    _attr_pending.add(rid)
+                    _attr_queue.put((repo, rid))
+                home_m, hosted_m = _attributed_minutes(rid)
+                home_minutes += home_m
+                hosted_minutes += hosted_m
     return {"in_progress": in_progress, "per_hour": per_hour, "count": count,
             "success": success, "failure": failure, "minutes": minutes,
+            "home_minutes": home_minutes, "hosted_minutes": hosted_minutes,
             "active": bool(in_progress)}
 
 
@@ -384,11 +466,244 @@ def get_runs(force_full=False):
               "today": {"count": sum(st["count"] for st in states),
                         "success": sum(st["success"] for st in states),
                         "failure": sum(st["failure"] for st in states),
-                        "minutes": round(sum(st["minutes"] for st in states), 1)}}
+                        "minutes": round(sum(st["minutes"] for st in states), 1),
+                        "home_minutes": round(sum(st["home_minutes"] for st in states), 1),
+                        "hosted_minutes": round(sum(st["hosted_minutes"] for st in states), 1)}}
     with _lock:
         _gh_cache["runs"] = result
         _gh_cache["runs_ts"] = now
     return result
+
+
+# ---- cloud billing ----------------------------------------------------------
+# GitHub-hosted (cloud) Actions minutes and spend from the org billing usage
+# endpoints, polled at BILLING_TTL. Self-hosted runners never appear here:
+# they are free. The usage rows are per repository, so we learn *where* the
+# cloud minutes went; the summary rolls the month up per SKU.
+_billing = {"ts": 0.0, "data": None}
+
+
+def _home_repo_day(repo, day):
+    """Home minutes for one repo on one UTC day: runs created that day,
+    completed jobs on home labels — same math as the live today split.
+    None when any call failed (the repo-day is retried next pass)."""
+    total = 0.0
+    data = gh_json(f"repos/{repo}/actions/runs?per_page=100&created={day}..{day}")
+    if not isinstance(data, dict):
+        return None
+    for run in data.get("workflow_runs", []):
+        if run.get("status") != "completed":
+            continue
+        jobs = gh_json(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
+        if not isinstance(jobs, dict):
+            return None
+        for j in jobs.get("jobs", []):
+            if j.get("status") != "completed":
+                continue
+            labels = j.get("labels", []) or []
+            if "self-hosted" not in labels and j.get("runner_group_name") != "home":
+                continue
+            st, cp = _parse_iso(j.get("started_at") or ""), _parse_iso(j.get("completed_at") or "")
+            if st and cp and cp > st:
+                total += (cp - st).total_seconds() / 60.0
+    return round(total, 1)
+
+
+def _home_total(home_days, d, repos):
+    """A day counts only once every repo has been measured; partial sums never show."""
+    slot = home_days.get(d) or {}
+    if isinstance(slot, (int, float)):   # old whole-day format
+        return round(float(slot), 1)
+    if "_total" in slot:                 # migrated old whole-day measurement
+        return round(slot["_total"], 1)
+    if not repos or not all(r in slot for r in repos):
+        return None
+    return round(sum(slot.values()), 1)
+
+
+def _load_history():
+    try:
+        with open(BILLING_HISTORY) as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}
+    except (OSError, ValueError):
+        return {}
+    for entry in data.values():          # JSON turns int day-keys into strings
+        if isinstance(entry, dict):
+            for key in ("days", "home"):
+                if isinstance(entry.get(key), dict):
+                    entry[key] = {int(k) if str(k).isdigit() else k: v for k, v in entry[key].items()}
+                    for dk, dv in list(entry[key].items()):
+                        if key == "home" and isinstance(dv, (int, float)):
+                            entry[key][dk] = {"_total": float(dv)}   # old whole-day format
+    return data
+
+
+def _save_history(data):
+    try:
+        tmp = BILLING_HISTORY + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, BILLING_HISTORY)
+    except OSError:
+        pass
+
+
+def _backfill_days(month, year):
+    """Per-day cloud minutes and per-repo home minutes for past days of this
+    month. Progress persists per repo-day in BILLING_HISTORY and each pass
+    stops when the API quota runs low, so it converges over hours without
+    ever starving the dashboard's own scanning."""
+    history = _load_history()
+    entry = history.setdefault(month, {"days": {}, "home": {}})
+    days, home = entry["days"], entry.setdefault("home", {})
+    today = datetime.now(timezone.utc).day
+    repos = get_repos()
+    for d in sorted(range(1, today), reverse=True):   # newest first: recent days land early
+        if d not in days:
+            data = gh_json(f"organizations/{ORG}/settings/billing/usage?year={year}&month={int(month[5:])}&day={d}")
+            if isinstance(data, dict):
+                days[d] = round(sum(float(i.get("quantity") or 0)
+                                    for i in data.get("usageItems", [])
+                                    if str(i.get("unitType", "")).lower() == "minutes"), 1)
+                _save_history(history)
+        slot = home.setdefault(d, {})
+        if isinstance(slot, (int, float)):
+            slot = home[d] = {"_total": float(slot)}   # migrated: already fully measured
+        todo = [] if "_total" in slot else [r for r in repos if r not in slot]
+        if todo and not _budget_low():
+            day = f"{month}-{d:02d}"
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(zip(todo, pool.map(lambda r: _home_repo_day(r, day), todo)))
+            for repo, mins in results:
+                if mins is not None:
+                    slot[repo] = mins
+            _save_history(history)
+        if _budget_low():
+            break
+    now = datetime.now(timezone.utc)
+    prev = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
+    for old in [k for k in history
+                if (int(k[:4]), int(k[5:])) not in ((now.year, now.month), prev)]:
+        del history[old]          # keep this month and the previous one only
+    _save_history(history)
+    return days, home
+
+
+def _budget_block(total_cloud, days, home_days, today_home, repos):
+    """Subscription pacing and the daily table: linear allowance vs actuals.
+    A past day's home cell stays None until every repo has been measured."""
+    now = datetime.now(timezone.utc)
+    dim = calendar.monthrange(now.year, now.month)[1]
+    series, cum = [], 0.0
+    past_cloud = sum(days.get(d, 0.0) for d in range(1, now.day))
+    rows, cc, hc = [], 0.0, 0.0
+    for d in range(1, now.day + 1):
+        cloud = float(total_cloud) - past_cloud if d == now.day else days.get(d, 0.0)
+        cloud = max(0.0, cloud)          # a revised-down total beats a negative day
+        home = float(today_home) if d == now.day else _home_total(home_days, d, repos)
+        cum += cloud
+        series.append(round(cum))
+        cc += cloud
+        hc += home or 0.0
+        rows.append([d, round(cloud), round(cc),
+                     None if home is None else round(home, 1), round(hc, 1)])
+    pace = BUDGET_MINUTES * now.day / dim
+    return {"included": BUDGET_MINUTES, "days_in_month": dim, "day": now.day,
+            "pace": round(pace), "used": round(cum),
+            "state": "under" if cum <= pace else "over",
+            "series": series}, rows
+
+
+def _sku_key(sku):
+    s = (sku or "").lower()
+    for needle, key in (("linux", "linux"), ("windows", "windows"), ("macos", "macos")):
+        if needle in s:
+            return key
+    return "other"
+
+
+def _cached_days(month):
+    entry = _load_history().get(month, {})
+    return entry.get("days", {}), entry.get("home", {})
+
+
+def get_billing(backfill=False):
+    """This calendar month's cloud minutes, included-quota absorption and spend.
+    Pure fetch — the background loop owns caching; backfill fills missing days."""
+    if not ORG:
+        return None
+    now = time.time()
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    minute_skus, storage_skus = {}, {}
+    gross = inc_usd = net_usd = inc_min = 0.0
+    summary = gh_json(f"organizations/{ORG}/settings/billing/usage/summary")
+    if isinstance(summary, dict):
+        for it in summary.get("usageItems", []):
+            gross += float(it.get("grossAmount") or 0)
+            inc_usd += float(it.get("discountAmount") or 0)
+            net_usd += float(it.get("netAmount") or 0)
+            if str(it.get("unitType", "")).lower() == "minutes":
+                key = _sku_key(it.get("sku"))
+                minute_skus[key] = minute_skus.get(key, 0.0) + float(it.get("grossQuantity") or 0)
+                inc_min += float(it.get("discountQuantity") or 0)
+            else:
+                sku = str(it.get("sku", "?"))
+                storage_skus[sku] = storage_skus.get(sku, 0.0) + float(it.get("grossQuantity") or 0)
+    per_repo = {}
+    usage = gh_json(f"organizations/{ORG}/settings/billing/usage?year={month[:4]}&month={int(month[5:])}")
+    if isinstance(usage, dict):
+        for it in usage.get("usageItems", []):
+            if str(it.get("unitType", "")).lower() != "minutes":
+                continue
+            if not str(it.get("date", "")).startswith(month):    # params are a hint; filter for real
+                continue
+            repo = str(it.get("repositoryName") or "?")
+            per_repo[repo] = per_repo.get(repo, 0.0) + float(it.get("quantity") or 0)
+    data = {"month": month, "fetched": now,
+            "minutes": {k: round(v, 1) for k, v in minute_skus.items()},
+            "included_minutes": round(inc_min, 1),
+            "gross_usd": round(gross, 2), "included_usd": round(inc_usd, 2),
+            "net_usd": round(net_usd, 2),
+            "storage": {k: round(v, 1) for k, v in storage_skus.items()},
+            "top": [[repo, round(m, 1)] for repo, m in sorted(per_repo.items(), key=lambda kv: -kv[1])[:3]]}
+    if backfill:
+        days, home_days = _backfill_days(month, int(month[:4]))
+    else:
+        days, home_days = _cached_days(month)
+    with _lock:
+        today_home = float((_gh_cache["runs"] or {}).get("today", {}).get("home_minutes", 0))
+    budget, rows = _budget_block(sum(minute_skus.values()), days, home_days, today_home, get_repos())
+    data["budget"], data["table"] = budget, {"month": month, "rows": rows}
+    return data
+
+
+def _publish_billing():
+    data = get_billing()
+    if data is None:
+        return
+    with _lock:
+        if _billing["data"] is not None and not data["minutes"] and _billing["data"].get("minutes"):
+            return                       # failed refresh: keep the last good numbers
+        _billing["data"], _billing["ts"] = data, time.time()
+
+
+def _billing_loop():
+    """Refresh billing off the page-request path; the day-by-day backfill is
+    slow (hundreds of gh calls once), so publish the fast numbers first. When
+    the API quota runs low, slow right down instead of joining the stampede."""
+    while True:
+        try:
+            _publish_billing()
+            if not _budget_low():
+                get_billing(backfill=True)
+                _publish_billing()
+                time.sleep(BILLING_TTL)
+            else:
+                time.sleep(1800)
+        except Exception:
+            time.sleep(BILLING_TTL)
 
 
 _sys = {"ts": 0.0, "data": None}
@@ -428,19 +743,24 @@ def collect():
         runs = get_runs(force_full=True)
         runners, jobs, missing = _align(get_runners(), runs)
     runs = {**runs, "in_progress": jobs}
+    cloud_now = [j for j in jobs if j.get("home") is False]
+    runs["cloud_now"] = {"jobs": len(cloud_now),
+                         "minutes": round(sum(j.get("elapsed", 0) for j in cloud_now) / 60.0, 1)}
     now = time.time()
     if _sys["data"] is None or now - _sys["ts"] >= 1.0:   # >=1s between samples keeps rate deltas stable with several tabs
         _sys["data"] = {"cpu": read_cpu(), "mem": read_mem(), "net": read_net(),
                         "disk": read_disk(), "load": read_load(), "gpu": read_gpu()}
         _sys["ts"] = now
     return {"ts": now, **_sys["data"], "runners": runners, "runs": runs,
-            "unmatched": sorted(missing), "health": get_health(), "org": ORG, "repos": get_repos()}
+            "unmatched": sorted(missing), "health": get_health(), "billing": _billing["data"],
+            "org": ORG, "repos": get_repos()}
 
 
 # ---- health checks ----------------------------------------------------------
 # checks.json is a list of {name, url, group?, expect?, contains?, timeout?,
-# interval?, fails?}. A check is "down" after `fails` consecutive failures so a
-# single dropped request does not flap the block. The file is re-read when it
+# interval?, fails?, page?}. A check is "down" after `fails` consecutive failures so a
+# single dropped request does not flap the block; "page": true also sends Pushover
+# alerts for that check (see alerting below). The file is re-read when it
 # changes. Probing runs on its own thread: never on a page request, no GitHub quota.
 _health = {"cfg": [], "mtime": None, "state": {}}
 
@@ -508,6 +828,7 @@ def _run_check(c):
         new = "degraded"                         # failed once, not yet confirmed
     if new != st["status"]:
         st["since"] = now
+        _maybe_page(c, new, err)
     st.update(status=new, code=code, ms=ms, error=err, checked=now)
 
 
@@ -519,6 +840,10 @@ def _health_loop():
             due = [c for c in _health["cfg"]
                    if now - _health["state"].get(_check_id(c), {}).get("checked", 0) >= float(c.get("interval", 30))]
             list(pool.map(_run_check, due))
+            for c in due:
+                st = _health["state"].get(_check_id(c))
+                if st and (st["status"] == "down" or _alert.get(_check_id(c), {}).get("last_page") is not None):
+                    _maybe_page(c, st["status"], st.get("error", ""))
             time.sleep(1)
 
 
@@ -531,6 +856,62 @@ def get_health():
                     "ms": st and st.get("ms"), "error": st and st.get("error"),
                     "since": st and st["since"], "checked": st and st.get("checked")})
     return out
+
+
+# ---- alerting ---------------------------------------------------------------
+# Optional Pushover paging for checks that opt in with "page": true in
+# checks.json. Credentials live in PUSHOVER_DIR as app-token and user-key
+# (chmod 600), the same two values the controller's install-pushover takes;
+# a missing or malformed dir sends nothing and never fails a check.
+_alert = {}             # check id -> {"last_page": ts|None} for paged checks
+
+
+def _alert_credentials():
+    try:
+        with open(os.path.join(PUSHOVER_DIR, "app-token")) as fh:
+            token = fh.read(256).strip()
+        with open(os.path.join(PUSHOVER_DIR, "user-key")) as fh:
+            user = fh.read(256).strip()
+    except OSError:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9]{30}", token) is None or re.fullmatch(r"[A-Za-z0-9]{30}", user) is None:
+        return None
+    return token, user
+
+
+def _send_pushover(token, user, title, message, priority):
+    """True only when Pushover answers 200 with status 1. Never raises, never logs a value."""
+    form = urllib.parse.urlencode({"token": token, "user": user, "title": title[:250],
+                                   "message": message[:PUSHOVER_LIMIT], "priority": str(priority)})
+    request = urllib.request.Request("https://api.pushover.net/1/messages.json",
+                                     data=form.encode("ascii"), method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=PUSHOVER_TIMEOUT) as answer:
+            return answer.status == 200 and json.loads(answer.read(4096)).get("status") == 1
+    except Exception:
+        return False
+
+
+def _maybe_page(c, status, error):
+    """Page on a paged check's transition to down, re-page while it stays down,
+    and send one recovery note on the way back up. Alerting never raises."""
+    if not c.get("page"):
+        return
+    state = _alert.setdefault(_check_id(c), {"last_page": None})
+    who = f'{c.get("group", "")} {c.get("name", c["url"])}'.strip()
+    creds = _alert_credentials()
+    if status == "down":
+        now = time.time()
+        if state["last_page"] is None or now - state["last_page"] >= ALERT_REALERT_SECONDS:
+            if creds and _send_pushover(creds[0], creds[1], f"apps {ALERT_LABEL}: {who} down",
+                                        f"{ALERT_LABEL}: {who} ({c['url']}) is down: {error or 'no response'}. "
+                                        "On the host: journalctl --user -u home-runner-dash.service", 1):
+                state["last_page"] = now
+    elif state["last_page"] is not None:
+        if creds:
+            _send_pushover(creds[0], creds[1], f"apps {ALERT_LABEL}: {who} up",
+                           f"{ALERT_LABEL}: {who} passes again.", 0)
+        state["last_page"] = None
 
 
 # ---- web --------------------------------------------------------------------
@@ -557,6 +938,14 @@ PAGE = r"""<!doctype html>
   .bar{height:8px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:4px}
   .bar>i{display:block;height:100%;border-radius:5px;transition:width .4s ease}
   .cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(26px,1fr));gap:4px}
+  .tbl{width:100%;border-collapse:collapse;font-size:12px;margin-top:2px}
+  .tbl th{color:var(--dim);font-weight:600;text-align:right;padding:2px 4px;border-bottom:1px solid var(--line)}
+  .tbl th:first-child{text-align:left}
+  .tbl td{padding:2px 4px;text-align:right;border-bottom:1px solid var(--line)}
+  .tbl td:first-child{text-align:left;color:var(--dim)}
+  .btn{display:inline-block;padding:4px 12px;border:1px solid var(--line);border-radius:6px;
+       color:var(--fg);text-decoration:none;font-size:12px}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
   .core{height:34px;background:var(--line);border-radius:3px;position:relative;overflow:hidden}
   .core>i{position:absolute;bottom:0;left:0;right:0;transition:height .4s ease}
   .slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
@@ -599,6 +988,24 @@ PAGE = r"""<!doctype html>
       <h2 style="margin-top:14px">Jobs / hour (UTC)</h2>
       <canvas id="spark" width="600" height="46"></canvas></div>
 
+    <div class="panel" id="billingpanel" style="display:none"><h2>Cloud minutes <span id="billmonth" class="sub"></span></h2>
+      <div class="row"><span>cloud minutes</span><span class="big" id="cloudmin">–</span></div>
+      <div class="row"><span>included quota absorbed</span><span id="incmin">–</span></div>
+      <div class="row"><span>overage minutes</span><span id="overmin">–</span></div>
+      <div class="row" style="margin-top:10px"><span>spend this month</span><span class="big" id="netusd">–</span></div>
+      <div class="row"><span>of gross cloud value</span><span id="billusd">–</span></div>
+      <div id="skurows"></div>
+      <h2 style="margin-top:14px">Today: home vs cloud</h2>
+      <div class="row"><span>home (free)</span><span id="homemin">–</span></div>
+      <div class="row"><span>cloud (billed)</span><span id="hostedmin">–</span></div>
+      <div class="row"><span>on cloud right now</span><span id="cloudnow">–</span></div>
+      <div class="bar"><i id="homebar" style="width:0;background:var(--accent)"></i></div>
+      <h2 style="margin-top:14px">Subscription pace</h2>
+      <canvas id="budget" width="600" height="46"></canvas>
+      <div class="foot" id="budgettxt"></div>
+      <div class="row" style="margin-top:12px"><a class="btn" href="/details">daily minutes &#8594;</a></div>
+      <div class="foot" id="toprepo"></div></div>
+
     <div class="panel"><h2>Running now</h2>
       <div id="running"><div class="sub">idle — nothing building</div></div>
       <div class="foot"><span style="color:var(--ok)">●</span> home runner &nbsp; ☁ GitHub-hosted (doesn't use your slots)</div></div>
@@ -632,6 +1039,7 @@ const $=id=>document.getElementById(id);
 function col(p){return p<50?'var(--ok)':p<85?'var(--busy)':'var(--bad)';}
 function human(b){b*=1;const u=['B','K','M','G'];let i=0;while(b>=1024&&i<3){b/=1024;i++;}return b.toFixed(b<10&&i?1:0)+u[i]+'/s';}
 function dur(s){s|=0;const m=(s/60)|0;return m?m+'m'+String(s%60).padStart(2,'0')+'s':s+'s';}
+function fmtMin(m){m=Math.round(m||0);return m>=60?(m/60).toFixed(1)+'h':m+'m';}
 
 function drawSpark(data){
   const c=$('spark'),x=c.getContext('2d'),W=c.width,H=c.height;
@@ -640,6 +1048,23 @@ function drawSpark(data){
     x.fillStyle=data[i]?'var(--accent)':'#30363d';
     x.fillStyle=data[i]?getComputedStyle(document.body).getPropertyValue('--accent'):'#30363d';
     x.fillRect(i*bw+1,H-h,bw-2,h||1);}
+}
+
+function drawBudget(b){
+  const c=$('budget');if(!c)return;const x=c.getContext('2d'),W=c.width,H=c.height;
+  x.clearRect(0,0,W,H);
+  if(!b)return;
+  const ok=getComputedStyle(document.body).getPropertyValue('--ok').trim()||'#3fb950';
+  const bad=getComputedStyle(document.body).getPropertyValue('--bad').trim()||'#f85149';
+  const dimv=getComputedStyle(document.body).getPropertyValue('--dim').trim()||'#8b949e';
+  const bw=W/b.days_in_month;
+  (b.series||[]).forEach((v,i)=>{
+    const pace=(i+1)*b.included/b.days_in_month;
+    const h=Math.min(H-4, v/b.included*(H-6));
+    x.fillStyle=v<=pace?ok:bad;
+    x.fillRect(i*bw+1,H-h,bw-2,h||1);});
+  x.strokeStyle=dimv;x.beginPath();
+  x.moveTo(0,H-1);x.lineTo(W,1);x.stroke();
 }
 
 async function tick(){
@@ -678,6 +1103,40 @@ async function tick(){
   $('jobs').textContent=t.count;$('ok').textContent=t.success;$('fail').textContent=t.failure;
   $('min').textContent=t.minutes;
   drawSpark(d.runs.per_hour);
+  // cloud billing
+  const b=d.billing;
+  $('billingpanel').style.display=b?'':'none';
+  if(b){
+    const mins=b.minutes||{};
+    const total=Math.round((mins.linux||0)+(mins.windows||0)+(mins.macos||0));
+    $('billmonth').textContent='· '+b.month;
+    $('cloudmin').textContent=total.toLocaleString();
+    $('incmin').textContent=Math.round(b.included_minutes).toLocaleString()+' min';
+    $('overmin').textContent=Math.max(0,Math.round(total-b.included_minutes)).toLocaleString()+' min';
+    $('netusd').textContent='$'+b.net_usd.toFixed(2);
+    $('netusd').style.color=b.net_usd>0?'var(--bad)':'var(--ok)';
+    $('billusd').textContent='$'+b.gross_usd.toFixed(2)+' gross · $'+b.included_usd.toFixed(2)+' absorbed';
+    const skuNames={linux:'Linux ×1',windows:'Windows ×2',macos:'macOS ×10'};
+    $('skurows').innerHTML=['linux','windows','macos'].filter(k=>mins[k]).map(k=>
+      `<div class="row"><span>${skuNames[k]}</span><span>${Math.round(mins[k]).toLocaleString()} min</span></div>`).join('');
+    const th=t.home_minutes||0,tc=t.hosted_minutes||0;
+    $('homemin').textContent=fmtMin(th);
+    $('hostedmin').textContent=fmtMin(tc)+(tc>0?' (cloud)':'');
+    const cn=d.runs.cloud_now||{jobs:0,minutes:0};
+    $('cloudnow').textContent=cn.jobs?(cn.jobs+' job'+(cn.jobs>1?'s':'')+' · '+Math.round(cn.minutes).toLocaleString()+' min burning'):'none';
+    $('homebar').style.width=(100*th/Math.max(1,th+tc))+'%';
+    $('homebar').style.background=th+tc?'var(--accent)':'var(--line)';
+    drawBudget(b.budget);
+    const bg=b.budget;
+    if(bg){
+      $('budgettxt').textContent='day '+bg.day+'/'+bg.days_in_month+' · '
+        +bg.used.toLocaleString()+' of '+bg.included.toLocaleString()+' min used ('
+        +Math.round(100*bg.used/bg.included)+'%) · pace '+bg.pace.toLocaleString()+' min ('
+        +Math.round(100*bg.used/bg.pace)+'%)';
+      $('budgettxt').style.color=bg.state==='under'?'var(--ok)':'var(--bad)';
+    }
+    $('toprepo').textContent=b.top&&b.top.length?('cloud minutes by repo: '+b.top.map(r=>r[0]+' '+Math.round(r[1]).toLocaleString()).join(' · ')):'';
+  }
   // running
   const ip=d.runs.in_progress;
   const hosted=ip.filter(j=>j.home===false), mine=ip.filter(j=>j.home!==false);
@@ -734,6 +1193,65 @@ tick();setInterval(tick,1500);
 </script>
 </body></html>"""
 
+DETAILS = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloud minutes — daily details</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#21262d; --fg:#e6edf3; --dim:#8b949e;
+    --accent:#2f81f7; --ok:#3fb950; --busy:#d29922; --bad:#f85149;
+  }
+  *{box-sizing:border-box}
+  body{margin:0 auto;max-width:720px;background:var(--bg);color:var(--fg);
+    font:14px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:20px 16px}
+  h1{font-size:16px;margin:0 0 2px;letter-spacing:.5px}
+  a{color:var(--accent);text-decoration:none}
+  .sub{color:var(--dim);font-size:12px;margin-bottom:14px}
+  .tbl{width:100%;border-collapse:collapse;font-size:13px}
+  .tbl th{color:var(--dim);font-weight:600;text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}
+  .tbl th:first-child{text-align:left}
+  .tbl td{padding:4px 6px;text-align:right;border-bottom:1px solid var(--line)}
+  .tbl td:first-child{text-align:left;color:var(--dim)}
+  .foot{color:var(--dim);font-size:12px;margin-top:14px}
+  @media (prefers-color-scheme:light){:root:not([data-theme]){
+    --bg:#f6f8fa;--panel:#fff;--line:#d0d7de;--fg:#1f2328;--dim:#656d76}}
+</style></head>
+<body>
+  <h1>CLOUD MINUTES <span id="head" class="sub"></span></h1>
+  <div class="sub"><a href="/">&#8592; dashboard</a> &nbsp;<span id="sub"></span></div>
+  <table class="tbl" id="t"></table>
+  <div class="foot" id="foot"></div>
+<script>
+const $=id=>document.getElementById(id);
+async function tick(){
+  let d;try{d=await (await fetch('/api/stats')).json();}catch(e){$('head').textContent='server unreachable';return;}
+  const b=d.billing;
+  if(!b||!b.table){$('t').innerHTML='<tr><td style="text-align:left">no billing data yet — the background fetch has not landed</td></tr>';return;}
+  const tb=b.table, bg=b.budget||{}, mins=b.minutes||{};
+  const total=Math.round((mins.linux||0)+(mins.windows||0)+(mins.macos||0));
+  const cn=d.runs&&d.runs.cloud_now;
+  $('head').textContent='· '+tb.month;
+  $('sub').textContent=total.toLocaleString()+' cloud min · $'+(b.net_usd||0).toFixed(2)+' spend'
+    +(bg.included?' · '+Math.round(100*(bg.used||0)/bg.included)+'% of '+bg.included.toLocaleString()+' included':'')
+    +' · '+(cn&&cn.jobs?cn.jobs+' cloud job'+(cn.jobs>1?'s':'')+' running ('+Math.round(cn.minutes).toLocaleString()+' min now)':'no cloud jobs running now')
+    +(bg.state?' · '+(bg.state==='under'?'under':'OVER')+' pace':'');
+  $('sub').style.color=bg.state==='over'?'var(--bad)':'var(--dim)';
+  let cc=0,hc=0;
+  const cell=v=>v==null?'&#8942;':Math.round(v).toLocaleString();   // minutes, same unit as cloud
+  const rows=tb.rows.map(r=>{cc=r[2];hc=r[4];
+    return '<tr><td>'+r[0]+'</td><td>'+Math.round(r[1]).toLocaleString()+'</td><td>'
+      +Math.round(r[2]).toLocaleString()+'</td><td>'+cell(r[3])+'</td><td>'+cell(r[4])+'</td></tr>';
+  }).join('');
+  const tot='<tr style="border-top:2px solid var(--line)"><td>&#931;</td><td></td><td>'
+    +Math.round(cc).toLocaleString()+'</td><td></td><td>'+cell(hc)+'</td></tr>';
+  $('t').innerHTML='<tr><th>day</th><th>cloud</th><th>cloud &#931;</th><th>home</th><th>home &#931;</th></tr>'+rows+tot;
+  $('foot').textContent='refresh 60s · '+new Date(d.ts*1000).toLocaleTimeString();
+}
+tick();setInterval(tick,60000);
+</script>
+</body></html>"""
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -755,6 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, body, "application/json")
         elif self.path in ("/", "/index.html"):
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path in ("/details", "/details.html"):
+            self._send(200, DETAILS.encode(), "text/html; charset=utf-8")
         else:
             self._send(404, b"not found", "text/plain")
 
@@ -765,8 +1285,11 @@ def main():
     read_net()
     read_disk()
     threading.Thread(target=_health_loop, daemon=True).start()
+    threading.Thread(target=_attribute_loop, daemon=True).start()
+    threading.Thread(target=_billing_loop, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Home-runner dashboard: http://{HOST}:{PORT}  (org={ORG} repos={','.join(REPOS)})")
+    print(f"alerting: {'configured' if _alert_credentials() else 'not configured'} (PUSHOVER_DIR={PUSHOVER_DIR})")
     print("Ctrl-C to stop.")
     try:
         srv.serve_forever()
@@ -775,4 +1298,13 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--test-alert" in sys.argv:
+        creds = _alert_credentials()
+        if creds is None:
+            print(f"alerting not configured: need 30-char app-token and user-key in {PUSHOVER_DIR}")
+            sys.exit(1)
+        ok = _send_pushover(creds[0], creds[1], f"apps {ALERT_LABEL}: test",
+                            f"{ALERT_LABEL}: test alert from the dashboard health checks.", 0)
+        print("test alert delivered" if ok else "test alert not delivered")
+        sys.exit(0 if ok else 1)
     main()
