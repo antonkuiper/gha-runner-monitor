@@ -8,3 +8,5 @@ venv/
 .DS_Store
 pushover/
 billing-history.json
+minutes.db
+minutes.db-*

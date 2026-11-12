@@ -197,3 +197,29 @@ powered-down acc environment shows red on the dashboard without waking anyone. F
 ## License
 
 [MIT](LICENSE)
+
+## Actions minutes forecast (`/minutes`)
+
+`minutes_db.py` collects, every 6 hours, how many Actions minutes GitHub has billed this month
+(per day and per repository, from the organization's billing usage API, read with your `gh` login)
+together with the home-runner minutes this monitor measures (GitHub does not bill those). It
+stores them in SQLite (`minutes.db`, next to the script) with one snapshot row per collection.
+
+The monitor serves the result at <http://localhost:8787/minutes>: the day of the month the included
+minutes run out at the last 7 full days' pace (above 31 good, 28–31 okay, 25–28 tight, below 25
+bad, below 20 very bad), the month curve against the quota, minutes per day billed and at home,
+how the forecast moved with each collection, how many minutes a day to move to home runners, and
+which repositories use the billed minutes. The page is laid out for phones too.
+
+```bash
+python3 minutes_db.py collect     # one collection now
+python3 minutes_db.py show        # print the current forecast
+cp contrib/gha-minutes-collect.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now gha-minutes-collect.timer
+```
+
+Settings: `BUDGET_MINUTES` (included minutes a month, default 50000), `MINUTES_DB`, `ORG`,
+`MONITOR_URL`. Overage is priced with the Linux per-minute price GitHub reports.
+
+To reach the page from another device (VPN, Home Assistant), the monitor must listen on the LAN
+(`HOST=0.0.0.0`) and the firewall must admit that device's subnet.

@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<title>Actions Minutes</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#21262d; --grid:#2a313a; --fg:#e6edf3; --dim:#8b949e;
+    --accent:#2f81f7; --home:#3fb950; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 var(--sans);
+    padding:max(12px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
+  main{max-width:980px;margin:0 auto;display:grid;gap:14px}
+  header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px}
+  h1{font:600 17px/1.2 var(--mono);margin:0;letter-spacing:.3px}
+  .sub{color:var(--dim);font-size:12px;font-family:var(--mono)}
+  a{color:var(--accent)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
+  .panel h2{font:600 11px/1.3 var(--mono);text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:0 0 10px}
+  .hero{display:grid;gap:12px;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}
+  @media (max-width:640px){.hero{grid-template-columns:1fr}}
+  .verdict{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .runout{font:700 52px/1 var(--mono);font-variant-numeric:tabular-nums}
+  .runout small{font-size:16px;color:var(--dim);font-weight:500;margin-right:4px}
+  .word{font:600 18px/1.2 var(--sans)}
+  .lede{margin:8px 0 0;color:var(--fg);max-width:60ch}
+  .lede b{font-variant-numeric:tabular-nums}
+  .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .kv>div{border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0}
+  .kv .k{font-size:11px;color:var(--dim);font-family:var(--mono)}
+  .kv .v{font:600 20px/1.2 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .good,.ok{color:var(--ok)} .tight{color:var(--warn)} .bad,.verybad{color:var(--bad)}
+  .chart{position:relative;width:100%}
+  .chart svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}
+  .chart text{font:11px var(--mono);fill:var(--dim)}
+  .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--dim);margin:0 0 8px;padding:0;list-style:none}
+  .legend li{display:inline-flex;align-items:center;gap:6px}
+  .sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+  .tip{position:absolute;pointer-events:none;background:#1c2330;border:1px solid var(--line);border-radius:8px;
+    padding:6px 9px;font:12px/1.4 var(--mono);color:var(--fg);box-shadow:0 6px 18px rgba(0,0,0,.45);max-width:250px;z-index:5}
+  .tblw{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+  th,td{padding:6px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+  th{font:600 11px var(--mono);color:var(--dim)}
+  th:first-child,td:first-child{text-align:left;white-space:normal}
+  .tblw{scrollbar-color:var(--line) transparent}
+  .note{color:var(--dim);font-size:12px;margin:8px 0 0;max-width:75ch}
+  .two{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .err{color:var(--bad)}
+</style></head>
+<body><main>
+  <header>
+    <h1>ACTIONS MINUTES · <span id="month">…</span></h1>
+    <span class="sub" id="collected">loading…</span>
+  </header>
+
+  <section class="panel hero" aria-labelledby="h-runout">
+    <div>
+      <h2 id="h-runout">Included minutes run out on</h2>
+      <div class="verdict"><span class="runout" id="runout"><small>day</small>—</span><span class="word" id="word"></span></div>
+      <p class="lede" id="lede">Loading…</p>
+    </div>
+    <div class="kv">
+      <div><div class="k">used so far</div><div class="v" id="used">—</div></div>
+      <div><div class="k">per day, last 7</div><div class="v" id="perday">—</div></div>
+      <div><div class="k">at month's pace</div><div class="v" id="runoutMonth">—</div></div>
+      <div><div class="k">over quota by month end</div><div class="v" id="over">—</div></div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-cum">
+    <h2 id="h-cum">Used this month vs the included minutes</h2>
+    <ul class="legend"><li><span class="sw" style="background:var(--accent)"></span>billed minutes, cumulative</li><li><span class="sw" style="background:transparent;border:1px dashed var(--accent)"></span>projection at last 7 days' pace</li><li><span class="sw" style="background:var(--bad)"></span>included quota</li></ul>
+    <div class="chart" id="cum"></div>
+    <p class="note">Background: the run-out-day bands. Red before day 25, amber 25–28, green after 28.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="h-daily">
+    <h2 id="h-daily">Minutes per day: GitHub-billed and home runners</h2>
+    <ul class="legend"><li><span class="sw" style="background:var(--accent)"></span>GitHub-billed</li><li><span class="sw" style="background:var(--home)"></span>home runners (free)</li><li><span class="sw" style="border-top:2px dashed var(--ok);height:0;width:14px"></span>1,613 a day keeps run-out past day 31</li></ul>
+    <div class="chart" id="daily"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-hist">
+    <h2 id="h-hist">How the forecast moved (every 6 hours)</h2>
+    <div class="chart" id="hist"></div>
+    <p class="note">Each point is one collection: the run-out day at the last 7 days' pace. Moving jobs to home runners pushes it up.</p>
+  </section>
+
+  <div class="two">
+    <section class="panel" aria-labelledby="h-move">
+      <h2 id="h-move">How much to move to home runners</h2>
+      <div class="tblw"><table><thead><tr><th>goal</th><th>max billed / day</th><th>move / day</th></tr></thead><tbody id="targets"></tbody></table></div>
+    </section>
+    <section class="panel" aria-labelledby="h-repos">
+      <h2 id="h-repos">Where the billed minutes go</h2>
+      <div class="tblw"><table><thead><tr><th>repository</th><th>this month</th><th>per day, last 7</th></tr></thead><tbody id="repos"></tbody></table></div>
+    </section>
+  </div>
+
+  <p class="note">Billed minutes come from GitHub's billing usage API; home-runner minutes from this monitor's own measurement (GitHub does not bill them). Collected every 6 hours into minutes.db. Today is left out of the forecast until it is over, and GitHub's numbers lag by a few hours. Quota and price: <span id="quota">50,000</span> included minutes, overage at $<span id="rate">0.006</span> a minute. <a href="/">Back to the runner dashboard</a></p>
+</main>
+
+<script>window.__MINUTES__ = /*__MINUTES_DATA__*/null;</script>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n == null ? '—' : Math.round(n).toLocaleString('en-US');
+const NS = 'http://www.w3.org/2000/svg';
+let DATA = null;
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function text(parent, x, y, s, anchor) { const t = el('text', {x, y, 'text-anchor': anchor || 'start'}, parent); t.textContent = s; return t; }
+function linear(d0, d1, r0, r1) { const f = (v) => r0 + (v - d0) / (d1 - d0) * (r1 - r0); f.inv = (p) => d0 + (p - r0) / (r1 - r0) * (d1 - d0); return f; }
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p; return 10 * p; }
+function svgFor(box, h) {
+  box.replaceChildren();
+  const w = Math.max(280, box.clientWidth);
+  const svg = el('svg', {viewBox: `0 0 ${w} ${h}`, role: 'img'}, box);
+  const tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; box.appendChild(tip);
+  return {svg, w, h, tip};
+}
+function showTip(box, tip, ev, lines) {
+  tip.replaceChildren(...lines.map((s) => { const d = document.createElement('div'); d.textContent = s; return d; }));
+  tip.hidden = false;
+  const r = box.getBoundingClientRect();
+  const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  tip.style.left = Math.max(0, Math.min(x + 12, box.clientWidth - tip.offsetWidth)) + 'px';
+  tip.style.top = Math.max(0, y - tip.offsetHeight - 10) + 'px';
+}
+function bindTip(box, tip, target, linesAt) {
+  const move = (ev) => { const l = linesAt(ev); if (l) showTip(box, tip, ev, l); else tip.hidden = true; };
+  target.addEventListener('pointermove', move);
+  target.addEventListener('pointerdown', move);
+  target.addEventListener('pointerleave', () => { tip.hidden = true; });
+}
+function bandClass(d) { return d > 31 ? 'good' : d >= 28 ? 'ok' : d >= 25 ? 'tight' : d >= 20 ? 'bad' : 'verybad'; }
+
+function drawCum() {
+  const D = DATA, f = D.forecast, box = $('cum');
+  const {svg, w, h, tip} = svgFor(box, 250);
+  svg.setAttribute('aria-label', 'Cumulative billed minutes this month against the included quota, with a projection');
+  const L = 50, R = 10, T = 12, B = 26, dim = D.days_in_month, last = Math.max(dim, 31);
+  const full = D.days.filter((d) => d.complete);
+  let c = 0; const pts = full.map((d) => ({day: d.day, billed: d.billed_minutes, home: d.home_minutes, cum: (c += d.billed_minutes)}));
+  const projEnd = f ? f.used + f.last7.per_day * (last - f.last_day) : 0;
+  const x = linear(0, last, L, w - R), y = linear(0, niceMax(Math.max(D.quota * 1.1, projEnd)), h - B, T);
+  [[0, 20, 'var(--bad)', .14], [20, 25, 'var(--bad)', .08], [25, 28, 'var(--warn)', .10], [28, last, 'var(--ok)', .07]].forEach(([a, b, col, op]) =>
+    el('rect', {x: x(a), y: T, width: x(b) - x(a), height: h - B - T, fill: col, 'fill-opacity': op}, svg));
+  const ymax = y.inv(T);
+  for (let i = 0; i <= 4; i++) { const v = ymax * i / 4, yy = y(v); el('line', {x1: L, x2: w - R, y1: yy, y2: yy, stroke: 'var(--grid)'}, svg); text(svg, L - 6, yy + 4, v >= 1000 ? (v / 1000) + 'k' : String(v), 'end'); }
+  const ticks = w < 480 ? [1, 10, 20, 25, 28, last] : [1, 5, 10, 15, 20, 25, 28, last];
+  ticks.forEach((d) => text(svg, x(d), h - 8, String(d), 'middle'));
+  el('line', {x1: L, x2: w - R, y1: y(D.quota), y2: y(D.quota), stroke: 'var(--bad)', 'stroke-width': 1.5}, svg);
+  text(svg, L + 4, y(D.quota) - 5, fmt(D.quota) + ' included');
+  if (f) el('line', {x1: x(f.last_day), y1: y(f.used), x2: x(last), y2: y(projEnd), stroke: 'var(--accent)', 'stroke-width': 1.5, 'stroke-dasharray': '5 4'}, svg);
+  if (pts.length) el('polyline', {points: pts.map((p) => `${x(p.day)},${y(p.cum)}`).join(' '), fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2.2}, svg);
+  pts.forEach((p) => el('circle', {cx: x(p.day), cy: y(p.cum), r: 3, fill: 'var(--accent)'}, svg));
+  if (f && f.last7.runout_day <= last) {
+    el('circle', {cx: x(f.last7.runout_day), cy: y(D.quota), r: 5, fill: 'var(--bad)'}, svg);
+    const t = text(svg, 0, y(D.quota) + 17, 'day ' + f.last7.runout_day.toFixed(1));
+    const tw = t.getComputedTextLength(); t.setAttribute('x', Math.max(L, Math.min(w - R - tw, x(f.last7.runout_day) - tw / 2)));
+  }
+  const hit = el('rect', {x: L, y: T, width: w - R - L, height: h - B - T, fill: 'transparent'}, svg);
+  bindTip(box, tip, hit, (ev) => {
+    const r = svg.getBoundingClientRect(); const day = Math.round(x.inv((ev.clientX - r.left) * w / r.width));
+    const p = pts.find((q) => q.day === day);
+    if (p) return [`day ${p.day}`, `${fmt(p.billed)} billed`, `${fmt(p.cum)} used so far`];
+    if (f && day > f.last_day && day <= last) return [`day ${day} (projected)`, `${fmt(f.used + f.last7.per_day * (day - f.last_day))} used`];
+    return null;
+  });
+}
+
+function drawDaily() {
+  const D = DATA, box = $('daily'), f = D.forecast;
+  const {svg, w, h, tip} = svgFor(box, 210);
+  svg.setAttribute('aria-label', 'Billed minutes and home-runner minutes per day');
+  const L = 44, R = 8, T = 10, B = 24, dim = D.days_in_month;
+  const top = Math.max(1800, ...D.days.map((d) => Math.max(d.billed_minutes, d.home_minutes || 0)));
+  const stepV = [250, 500, 1000, 2000].find((s) => top / s <= 5) || 5000;
+  const max = Math.ceil(top / stepV) * stepV;
+  const x = linear(0.5, dim + 0.5, L, w - R), y = linear(0, max, h - B, T);
+  for (let v = 0; v <= max; v += stepV) { const yy = y(v); el('line', {x1: L, x2: w - R, y1: yy, y2: yy, stroke: 'var(--grid)'}, svg); text(svg, L - 6, yy + 4, v >= 1000 ? (v / 1000) + 'k' : String(v), 'end'); }
+  const bw = Math.max(2, (x(2) - x(1)) * 0.38);
+  D.days.forEach((d) => {
+    const cx = x(d.day), op = d.complete ? 1 : 0.45;
+    el('rect', {x: cx - bw - 0.5, y: y(d.billed_minutes), width: bw, height: y(0) - y(d.billed_minutes), fill: 'var(--accent)', 'fill-opacity': op, rx: 1.5}, svg);
+    if (d.home_minutes != null) el('rect', {x: cx + 0.5, y: y(d.home_minutes), width: bw, height: y(0) - y(d.home_minutes), fill: 'var(--home)', 'fill-opacity': op, rx: 1.5}, svg);
+  });
+  const good = Math.round(D.quota / 31);
+  el('line', {x1: L, x2: w - R, y1: y(good), y2: y(good), stroke: 'var(--ok)', 'stroke-dasharray': '4 3', 'stroke-width': 1.3}, svg);
+  const step = w < 480 ? 5 : 2;
+  for (let d = 1; d <= dim; d += step) text(svg, x(d), h - 7, String(d), 'middle');
+  const hit = el('rect', {x: L, y: T, width: w - R - L, height: h - B - T, fill: 'transparent'}, svg);
+  bindTip(box, tip, hit, (ev) => {
+    const r = svg.getBoundingClientRect(); const day = Math.round(x.inv((ev.clientX - r.left) * w / r.width));
+    const d = D.days.find((q) => q.day === day); if (!d) return null;
+    return [`day ${d.day}${d.complete ? '' : ' (so far)'}`, `${fmt(d.billed_minutes)} billed`, `${d.home_minutes == null ? 'not measured' : fmt(d.home_minutes)} on home runners`];
+  });
+}
+
+function drawHist() {
+  const D = DATA, box = $('hist');
+  const S = D.snapshots.filter((s) => s.runout_last7 != null);
+  const {svg, w, h, tip} = svgFor(box, 170);
+  svg.setAttribute('aria-label', 'Projected run-out day at each 6-hourly collection');
+  if (S.length < 2) { box.querySelector('svg').remove(); const p = document.createElement('p'); p.className = 'note'; p.textContent = S.length ? 'One collection so far; the line starts after the next one (every 6 hours).' : 'No collections yet.'; box.prepend(p); return; }
+  const L = 34, R = 8, T = 10, B = 24;
+  const t0 = S[0].ts, t1 = S[S.length - 1].ts;
+  const lo = Math.min(18, ...S.map((s) => s.runout_last7)) , hi = Math.max(36, ...S.map((s) => s.runout_last7));
+  const x = linear(t0, t1, L, w - R), y = linear(Math.floor(lo), Math.ceil(hi), h - B, T);
+  [[Math.floor(lo), 20, 'var(--bad)', .14], [20, 25, 'var(--bad)', .08], [25, 28, 'var(--warn)', .10], [28, 31, 'var(--ok)', .07], [31, Math.ceil(hi), 'var(--ok)', .14]].forEach(([a, b, col, op]) => {
+    if (b > a) el('rect', {x: L, width: w - R - L, y: y(b), height: y(a) - y(b), fill: col, 'fill-opacity': op}, svg);
+  });
+  [20, 25, 28, 31].forEach((d) => { if (d > lo && d < hi) text(svg, L - 5, y(d) + 4, String(d), 'end'); });
+  el('polyline', {points: S.map((s) => `${x(s.ts)},${y(s.runout_last7)}`).join(' '), fill: 'none', stroke: 'var(--fg)', 'stroke-width': 1.8}, svg);
+  S.forEach((s) => el('circle', {cx: x(s.ts), cy: y(s.runout_last7), r: 2.6, fill: 'var(--fg)'}, svg));
+  const df = (ts) => new Date(ts * 1000).toISOString().slice(5, 10);
+  text(svg, L, h - 7, df(t0)); text(svg, w - R, h - 7, df(t1), 'end');
+  const hit = el('rect', {x: L, y: T, width: w - R - L, height: h - B - T, fill: 'transparent'}, svg);
+  bindTip(box, tip, hit, (ev) => {
+    const r = svg.getBoundingClientRect(); const t = x.inv((ev.clientX - r.left) * w / r.width);
+    let best = S[0]; S.forEach((s) => { if (Math.abs(s.ts - t) < Math.abs(best.ts - t)) best = s; });
+    return [new Date(best.ts * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC', `run-out day ${best.runout_last7}`, `${fmt(best.per_day_last7)} billed / day`];
+  });
+}
+
+function fill() {
+  const D = DATA, f = D.forecast;
+  $('month').textContent = D.month;
+  $('collected').textContent = D.collected ? 'collected ' + new Date(D.collected * 1000).toLocaleString() : 'not collected yet';
+  $('quota').textContent = fmt(D.quota); $('rate').textContent = D.linux_rate;
+  if (!f) { $('lede').textContent = 'No complete day yet this month.'; return; }
+  const cls = bandClass(f.last7.runout_day);
+  const ro = $('runout'); ro.className = 'runout ' + cls; ro.replaceChildren(Object.assign(document.createElement('small'), {textContent: 'day'}), document.createTextNode(f.last7.runout_day.toFixed(1)));
+  const wd = $('word'); wd.className = 'word ' + cls; wd.textContent = f.last7.word;
+  $('lede').textContent = `At ${fmt(f.last7.per_day)} billed minutes a day (last 7 full days), the ${fmt(D.quota)} included minutes last until day ${f.last7.runout_day.toFixed(1)} of ${f.days_in_month}. ` +
+    (f.last7.over_minutes ? `That is about ${fmt(f.last7.over_minutes)} minutes ($${f.last7.over_usd.toFixed(2)}) over by month end.` : 'No overage expected this month.');
+  $('used').textContent = `${fmt(f.used)} / ${Math.round(f.used / D.quota * 100)}%`;
+  $('perday').textContent = fmt(f.last7.per_day);
+  const rm = $('runoutMonth'); rm.textContent = 'day ' + f.month.runout_day.toFixed(1); rm.className = 'v ' + bandClass(f.month.runout_day);
+  const ov = $('over'); ov.textContent = f.last7.over_minutes ? `${fmt(f.last7.over_minutes)} · $${f.last7.over_usd.toFixed(2)}` : 'none'; ov.className = 'v ' + (f.last7.over_minutes ? 'tight' : 'good');
+  $('targets').replaceChildren(...f.targets.map((t) => { const tr = document.createElement('tr'); [t.goal, fmt(t.max_per_day), t.move_per_day ? fmt(t.move_per_day) : 'none needed'].forEach((v) => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }); return tr; }));
+  $('repos').replaceChildren(...D.repos.map((r) => { const tr = document.createElement('tr'); [r.repo, fmt(r.billed_minutes), fmt(r.per_day_last7)].forEach((v) => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }); return tr; }));
+}
+
+function render() { if (!DATA || DATA.empty) return; fill(); drawCum(); drawDaily(); drawHist(); }
+async function load() {
+  try {
+    const r = await fetch('/api/minutes', {cache: 'no-store'});
+    DATA = await r.json();
+    if (DATA.error) throw new Error(DATA.error);
+    if (DATA.empty) { $('lede').textContent = 'No data yet: run `python3 minutes_db.py collect` once, or wait for the timer.'; return; }
+    render();
+  } catch (e) { $('lede').className = 'lede err'; $('lede').textContent = 'Could not load /api/minutes: ' + e.message; }
+}
+let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+DATA = window.__MINUTES__ || null;
+if (DATA && !DATA.empty && !DATA.error) render(); else load();
+setInterval(load, 10 * 60 * 1000);
+</script>
+</body></html>

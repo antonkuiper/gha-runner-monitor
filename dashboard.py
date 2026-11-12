@@ -55,6 +55,7 @@ BILLING_TTL = float(os.environ.get("BILLING_TTL", "300"))  # seconds between clo
 BUDGET_MINUTES = int(os.environ.get("BUDGET_MINUTES", "50000"))  # included plan minutes per month
 BILLING_HISTORY = os.environ.get("BILLING_HISTORY", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "billing-history.json"))
+MINUTES_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "minutes_page.html")
 PUSHOVER_DIR = os.environ.get("PUSHOVER_DIR",
                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "pushover"))
 ALERT_LABEL = os.environ.get("ALERT_LABEL", "anton-kvm")
@@ -1003,7 +1004,7 @@ PAGE = r"""<!doctype html>
       <h2 style="margin-top:14px">Subscription pace</h2>
       <canvas id="budget" width="600" height="46"></canvas>
       <div class="foot" id="budgettxt"></div>
-      <div class="row" style="margin-top:12px"><a class="btn" href="/details">daily minutes &#8594;</a></div>
+      <div class="row" style="margin-top:12px"><a class="btn" href="/details">daily minutes &#8594;</a><a class="btn" href="/minutes">forecast &#8594;</a></div>
       <div class="foot" id="toprepo"></div></div>
 
     <div class="panel"><h2>Running now</h2>
@@ -1275,6 +1276,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path in ("/details", "/details.html"):
             self._send(200, DETAILS.encode(), "text/html; charset=utf-8")
+        elif self.path.split("?")[0] in ("/minutes", "/minutes.html"):
+            try:
+                with open(MINUTES_PAGE, "r", encoding="utf-8") as fh:
+                    page = fh.read()
+            except OSError:
+                self._send(404, b"minutes_page.html missing", "text/plain")
+                return
+            try:   # inline the data so the first paint needs one request; the page still refreshes itself
+                import minutes_db
+                data = json.dumps(minutes_db.payload()).replace("</", "<\\/")
+                page = page.replace("/*__MINUTES_DATA__*/null", data, 1)
+            except Exception:
+                pass
+            self._send(200, page.encode(), "text/html; charset=utf-8")
+        elif self.path.startswith("/api/minutes"):
+            try:
+                import minutes_db          # local module: SQLite history written by its 6-hourly timer
+                body = json.dumps(minutes_db.payload()).encode()
+            except Exception as e:
+                body = json.dumps({"error": str(e)}).encode()
+            self._send(200, body, "application/json")
         else:
             self._send(404, b"not found", "text/plain")
 
