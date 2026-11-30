@@ -966,6 +966,11 @@ PAGE = r"""<!doctype html>
   .stat .v{font-size:22px;font-weight:700}
   .v.ok{color:var(--ok)} .v.bad{color:var(--bad)}
   canvas{width:100%;height:46px;display:block}
+  #budget{height:110px;cursor:zoom-in}
+  #zoom{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:50;padding:16px;cursor:zoom-out}
+  #zoom.on{display:flex}
+  #zoom .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;width:min(1100px,100%)}
+  #zoom canvas{height:auto;aspect-ratio:1200/520}
   .pulse{animation:p 1.4s infinite} @keyframes p{50%{opacity:.4}}
   .off{opacity:.5} .foot{color:var(--dim);font-size:11px;margin-top:12px}
   @media (prefers-color-scheme:light){:root:not([data-theme]){
@@ -1002,7 +1007,8 @@ PAGE = r"""<!doctype html>
       <div class="row"><span>on cloud right now</span><span id="cloudnow">–</span></div>
       <div class="bar"><i id="homebar" style="width:0;background:var(--accent)"></i></div>
       <h2 style="margin-top:14px">Subscription pace</h2>
-      <canvas id="budget" width="600" height="46"></canvas>
+      <canvas id="budget" width="600" height="120" title="click to enlarge"></canvas>
+      <div id="zoom"><div class="box"><h2>Subscription pace · daily and cumulative</h2><canvas id="budgetBig" width="1200" height="520"></canvas><div class="foot">green = under budget that day, red = over · line = cumulative stand around zero · click or Esc to close</div></div></div>
       <div class="foot" id="budgettxt"></div>
       <div class="row" style="margin-top:12px"><a class="btn" href="/details">daily minutes &#8594;</a><a class="btn" href="/minutes">forecast &#8594;</a></div>
       <div class="foot" id="toprepo"></div></div>
@@ -1051,22 +1057,43 @@ function drawSpark(data){
     x.fillRect(i*bw+1,H-h,bw-2,h||1);}
 }
 
-function drawBudget(b){
-  const c=$('budget');if(!c)return;const x=c.getContext('2d'),W=c.width,H=c.height;
+let budgetData=null;
+function drawBudget(b,id='budget'){
+  if(id==='budget')budgetData=b;
+  const c=$(id);if(!c)return;const x=c.getContext('2d'),W=c.width,H=c.height;
   x.clearRect(0,0,W,H);
-  if(!b)return;
-  const ok=getComputedStyle(document.body).getPropertyValue('--ok').trim()||'#3fb950';
-  const bad=getComputedStyle(document.body).getPropertyValue('--bad').trim()||'#f85149';
-  const dimv=getComputedStyle(document.body).getPropertyValue('--dim').trim()||'#8b949e';
-  const bw=W/b.days_in_month;
-  (b.series||[]).forEach((v,i)=>{
-    const pace=(i+1)*b.included/b.days_in_month;
-    const h=Math.min(H-4, v/b.included*(H-6));
-    x.fillStyle=v<=pace?ok:bad;
-    x.fillRect(i*bw+1,H-h,bw-2,h||1);});
-  x.strokeStyle=dimv;x.beginPath();
-  x.moveTo(0,H-1);x.lineTo(W,1);x.stroke();
+  if(!b||!b.series||!b.series.length)return;
+  const css=n=>getComputedStyle(document.body).getPropertyValue(n).trim();
+  const ok=css('--ok')||'#3fb950', bad=css('--bad')||'#f85149', fg=css('--fg')||'#e6edf3', dimv=css('--dim')||'#8b949e';
+  // per day: budget minus what was spent that day (green = under, red = over);
+  // the stand is the running sum of those daily deltas, drawn around a horizontal zero line
+  const bpd=b.included/b.days_in_month, bw=W/b.days_in_month;
+  const daily=[], stand=[];
+  let prev=0, st=0;
+  b.series.forEach((v)=>{const d=bpd-(v-prev); prev=v; st+=d; daily.push(d); stand.push(st);});
+  const amp=Math.max(1,...daily.map(Math.abs),...stand.map(Math.abs));
+  const mid=H/2, scale=(H/2-4)/amp, yOf=v=>mid-v*scale;
+  x.strokeStyle=dimv;x.lineWidth=1;x.beginPath();x.moveTo(0,mid);x.lineTo(W,mid);x.stroke();
+  x.globalAlpha=0.55;
+  daily.forEach((d,i)=>{const y0=yOf(0), y1=yOf(d);
+    x.fillStyle=d>=0?ok:bad;
+    x.fillRect(i*bw+1,Math.min(y0,y1),bw-2,Math.max(1,Math.abs(y1-y0)));});
+  x.globalAlpha=1;
+  x.strokeStyle=fg;x.lineWidth=1.8;x.beginPath();
+  stand.forEach((v,i)=>{const px=i*bw+bw/2, py=yOf(v); i?x.lineTo(px,py):x.moveTo(px,py);});
+  x.stroke();
+  const last=stand[stand.length-1];
+  x.fillStyle=last>=0?ok:bad;x.beginPath();
+  x.arc((stand.length-1)*bw+bw/2,yOf(last),3,0,2*Math.PI);x.fill();
 }
+function openBudgetZoom(){
+  if(!budgetData)return;
+  $('zoom').classList.add('on');drawBudget(budgetData,'budgetBig');
+}
+function closeBudgetZoom(){$('zoom').classList.remove('on');}
+$('budget').addEventListener('click',openBudgetZoom);
+$('zoom').addEventListener('click',closeBudgetZoom);
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeBudgetZoom();});
 
 async function tick(){
   let d;try{d=await (await fetch('/api/stats')).json();}catch(e){$('head').textContent='server unreachable';return;}
