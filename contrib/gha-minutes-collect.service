@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect GitHub Actions minutes into minutes.db (billed + home-runner)
+After=network-online.target home-runner-dash.service
+
+[Service]
+Type=oneshot
+# Adjust the path to wherever you cloned the repo.
+ExecStart=/usr/bin/python3 %h/dev/gha-runner-monitor/minutes_db.py collect
+Environment=ORG=amfeltlabs
+TimeoutStartSec=600
