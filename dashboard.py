@@ -7,7 +7,9 @@ A single-file, stdlib-only local web GUI that fuses live system/GPU load
 Data sources, all without sudo:
   - CPU / memory / network : /proc/stat, /proc/meminfo, /proc/net/dev
   - GPU                    : nvidia-smi (if present)
-  - Runner slots & jobs    : gh api (cached, slow cadence to spare the budget)
+  - Runner slots & jobs    : GitHub REST with ETag conditional requests (a 304
+                             is free), token from `gh auth token`; /api/stats
+                             reports calls, 304s and the core quota left
   - Cloud minutes & spend  : gh api org billing usage (cached, default every 5 min)
 
 Usage:
@@ -53,6 +55,10 @@ CHECKS_FILE = os.environ.get("CHECKS_FILE", os.path.join(os.path.dirname(os.path
 FULL_TTL = float(os.environ.get("FULL_TTL", "600"))       # seconds between sweeps of ALL repos
 BILLING_TTL = float(os.environ.get("BILLING_TTL", "300"))  # seconds between cloud-billing polls
 BUDGET_MINUTES = int(os.environ.get("BUDGET_MINUTES", "50000"))  # included plan minutes per month
+LIVE_RESERVE = int(os.environ.get("LIVE_RESERVE", "1000"))        # live scans pause below this many core calls left
+BACKFILL_RESERVE = int(os.environ.get("BACKFILL_RESERVE", "2500"))  # history backfill pauses below this
+HOME_MATH_VERSION = 2     # bump when the home-minutes math changes: stored days are measured again
+FORCE_MIN_INTERVAL = float(os.environ.get("FORCE_MIN_INTERVAL", "120"))  # seconds between forced full sweeps
 BILLING_HISTORY = os.environ.get("BILLING_HISTORY", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "billing-history.json"))
 MINUTES_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "minutes_page.html")
@@ -226,14 +232,99 @@ def read_gpu():
     return gpus or None
 
 
-def gh_json(path):
-    out = _run(["gh", "api", path], timeout=20)
-    if not out:
-        return None
+# ---- GitHub REST client -------------------------------------------------------
+# Direct HTTPS with conditional requests: every GET remembers its ETag, and a
+# 304 Not Modified answer is served from memory. GitHub does not count a 304
+# against the primary rate limit, so polling a list that has not changed is
+# free. The quota left comes from each response's X-RateLimit-Remaining header.
+API_ROOT = "https://api.github.com/"
+ETAG_CACHE_MAX = int(os.environ.get("ETAG_CACHE_MAX", "4000"))
+_token = {"value": None}
+_etags = {}                 # path -> (etag, parsed body, next-page url)
+_etag_lock = threading.Lock()
+_api_stats = {"since": time.time(), "calls": 0, "not_modified": 0, "errors": 0}
+
+
+def _gh_token(refresh=False):
+    if refresh or not _token["value"]:
+        _token["value"] = (_run(["gh", "auth", "token"], timeout=10) or "").strip() or None
+    return _token["value"]
+
+
+def _next_link(link_header):
+    for part in (link_header or "").split(","):
+        if 'rel="next"' in part:
+            m = re.search(r"<([^>]+)>", part)
+            if m:
+                return m.group(1)
+    return None
+
+
+def _gh_get(url_or_path, _retry=True):
+    """(parsed body, next-page url) for one GET, or (None, None) on failure."""
+    url = url_or_path if url_or_path.startswith("https://") else API_ROOT + url_or_path.lstrip("/")
+    token = _gh_token()
+    if not token:
+        return None, None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gha-runner-monitor"}
+    with _etag_lock:
+        cached = _etags.get(url)
+    if cached:
+        headers["If-None-Match"] = cached[0]
+    req = urllib.request.Request(url, headers=headers)
     try:
-        return json.loads(out)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8") or "null")
+            left = resp.headers.get("X-RateLimit-Remaining")
+            etag = resp.headers.get("ETag")
+            nxt = _next_link(resp.headers.get("Link"))
+        _api_stats["calls"] += 1
+        if left is not None and resp.headers.get("X-RateLimit-Resource", "core") == "core":
+            _rate["left"], _rate["ts"] = int(left), time.time()
+        if etag:
+            with _etag_lock:
+                if len(_etags) >= ETAG_CACHE_MAX:
+                    for k in list(_etags)[:ETAG_CACHE_MAX // 4]:   # drop the oldest quarter
+                        del _etags[k]
+                _etags[url] = (etag, body, nxt)
+        return body, nxt
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cached:
+            _api_stats["not_modified"] += 1
+            return cached[1], cached[2]
+        if e.code == 401 and _retry:
+            _gh_token(refresh=True)
+            return _gh_get(url, _retry=False)
+        left = e.headers.get("X-RateLimit-Remaining") if e.headers else None
+        if left is not None:
+            _rate["left"], _rate["ts"] = int(left), time.time()
+        _api_stats["errors"] += 1
+        return None, None
     except Exception:
+        _api_stats["errors"] += 1
+        return None, None
+
+
+def gh_json(path):
+    return _gh_get(path)[0]
+
+
+def gh_pages(path, key, max_pages=10):
+    """Concatenate `key` over up to max_pages pages; None when the first page fails.
+    Older pages rarely change, so after the first pass they come back as free 304s."""
+    body, nxt = _gh_get(path)
+    if not isinstance(body, dict) or not isinstance(body.get(key), list):
         return None
+    items = list(body[key])
+    pages = 1
+    while nxt and pages < max_pages:
+        more, nxt = _gh_get(nxt)
+        if not isinstance(more, dict) or not isinstance(more.get(key), list):
+            return None          # a partial list would undercount: treat the read as failed
+        items.extend(more[key])
+        pages += 1
+    return items
 
 
 _repo_cache = {"list": [], "ts": 0.0}
@@ -309,6 +400,22 @@ _attr_queue = queue.Queue()               # (repo, run_id) waiting for job-level
 _attr_pending = set()                     # run ids in the queue, so scans don't re-add them
 
 
+def _job_minutes(job):
+    """('home'|'hosted', minutes) for a completed job that actually ran, else None.
+
+    A job cancelled while it waited for a runner still gets started_at and
+    completed_at, so its queue time would read as runner time; it has no
+    runner_name, and that is how it is told apart."""
+    if job.get("status") != "completed" or not job.get("runner_name"):
+        return None
+    st, cp = _parse_iso(job.get("started_at") or ""), _parse_iso(job.get("completed_at") or "")
+    if not st or not cp or cp <= st:
+        return None
+    labels = job.get("labels", []) or []
+    home = "self-hosted" in labels or job.get("runner_group_name") == "home"
+    return ("home" if home else "hosted"), (cp - st).total_seconds() / 60.0
+
+
 def _attributed_minutes(run_id):
     """Cached home/hosted split for a completed run; (0, 0) while it is still pending."""
     if run_id is None:
@@ -323,23 +430,17 @@ def _fetch_job_minutes(repo, run_id):
     if _minute_cache["day"] != day:
         _minute_cache.update(day=day, runs={})
         _attr_pending.clear()
-    data = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+    jobs = gh_pages(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "jobs")
     home = hosted = 0.0
-    ok = isinstance(data, dict)
-    if ok:
-        for j in data.get("jobs", []):
-            if j.get("status") != "completed":
-                continue
-            started_j = _parse_iso(j.get("started_at") or "")
-            done_j = _parse_iso(j.get("completed_at") or "")
-            if not started_j or not done_j or done_j <= started_j:
-                continue
-            mins = (done_j - started_j).total_seconds() / 60.0
-            labels = j.get("labels", []) or []
-            if "self-hosted" in labels or j.get("runner_group_name") == "home":
-                home += mins
-            else:
-                hosted += mins
+    ok = jobs is not None
+    for j in jobs or []:
+        m = _job_minutes(j)
+        if m is None:
+            continue
+        if m[0] == "home":
+            home += m[1]
+        else:
+            hosted += m[1]
     _minute_cache["runs"][run_id] = (home, hosted) if ok else None
     _attr_pending.discard(run_id)
 
@@ -365,10 +466,10 @@ def _scan_repo(repo):
     in_progress, per_hour = [], [0] * 24
     count = success = failure = 0
     minutes = home_minutes = hosted_minutes = 0.0
-    data = gh_json(f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}")
-    if not data or not isinstance(data.get("workflow_runs"), list):
+    runs = gh_pages(f"repos/{repo}/actions/runs?per_page=100&created=%3E%3D{today}", "workflow_runs")
+    if runs is None:
         return None
-    for run in data["workflow_runs"]:
+    for run in runs:
         status = run.get("status")
         started = _parse_iso(run.get("run_started_at") or run.get("created_at") or "")
         if status in ("in_progress", "queued"):
@@ -431,8 +532,13 @@ def _scan_repo(repo):
             "active": bool(in_progress)}
 
 
-def _budget_low():
-    """True when the core API quota is nearly spent (the rate_limit call is free)."""
+def _budget_low(reserve=None):
+    """True when the core API quota left is under `reserve` (default LIVE_RESERVE).
+
+    Every response refreshes the count from its headers; the rate_limit call
+    (itself free) only runs when no response has been seen for a minute. The
+    quota is shared with every other gh user on the account, so the backfill
+    stops at a much higher reserve than the live view."""
     now = time.time()
     if now - _rate["ts"] > 60:
         try:
@@ -440,7 +546,7 @@ def _budget_low():
         except ValueError:
             _rate["left"] = 5000
         _rate["ts"] = now
-    return _rate["left"] < 400
+    return _rate["left"] < (LIVE_RESERVE if reserve is None else reserve)
 
 
 def get_runs(force_full=False):
@@ -489,24 +595,21 @@ def _home_repo_day(repo, day):
     completed jobs on home labels — same math as the live today split.
     None when any call failed (the repo-day is retried next pass)."""
     total = 0.0
-    data = gh_json(f"repos/{repo}/actions/runs?per_page=100&created={day}..{day}")
-    if not isinstance(data, dict):
+    runs = gh_pages(f"repos/{repo}/actions/runs?per_page=100&created={day}..{day}", "workflow_runs")
+    if runs is None:
         return None
-    for run in data.get("workflow_runs", []):
+    for run in runs:
         if run.get("status") != "completed":
             continue
-        jobs = gh_json(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
-        if not isinstance(jobs, dict):
+        if _budget_low(BACKFILL_RESERVE):
+            return None          # finish this repo-day on a later pass, not half-measured
+        jobs = gh_pages(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", "jobs")
+        if jobs is None:
             return None
-        for j in jobs.get("jobs", []):
-            if j.get("status") != "completed":
-                continue
-            labels = j.get("labels", []) or []
-            if "self-hosted" not in labels and j.get("runner_group_name") != "home":
-                continue
-            st, cp = _parse_iso(j.get("started_at") or ""), _parse_iso(j.get("completed_at") or "")
-            if st and cp and cp > st:
-                total += (cp - st).total_seconds() / 60.0
+        for j in jobs:
+            m = _job_minutes(j)
+            if m is not None and m[0] == "home":
+                total += m[1]
     return round(total, 1)
 
 
@@ -557,12 +660,19 @@ def _backfill_days(month, year):
     stops when the API quota runs low, so it converges over hours without
     ever starving the dashboard's own scanning."""
     history = _load_history()
-    entry = history.setdefault(month, {"days": {}, "home": {}})
+    entry = history.setdefault(month, {"days": {}, "home": {}, "home_v": HOME_MATH_VERSION})
+    if entry.get("home_v") != HOME_MATH_VERSION:
+        # Measured with the old math, which counted the queue time of jobs
+        # cancelled before they got a runner: measure those days again.
+        entry["home"], entry["home_v"] = {}, HOME_MATH_VERSION
+        _save_history(history)
     days, home = entry["days"], entry.setdefault("home", {})
     today = datetime.now(timezone.utc).day
     repos = get_repos()
     for d in sorted(range(1, today), reverse=True):   # newest first: recent days land early
-        if d not in days:
+        # GitHub's billing usage for a day keeps filling in for a while after
+        # it ends; a value frozen too early pushes the rest onto "today".
+        if d not in days or d >= today - 2:
             data = gh_json(f"organizations/{ORG}/settings/billing/usage?year={year}&month={int(month[5:])}&day={d}")
             if isinstance(data, dict):
                 days[d] = round(sum(float(i.get("quantity") or 0)
@@ -573,15 +683,15 @@ def _backfill_days(month, year):
         if isinstance(slot, (int, float)):
             slot = home[d] = {"_total": float(slot)}   # migrated: already fully measured
         todo = [] if "_total" in slot else [r for r in repos if r not in slot]
-        if todo and not _budget_low():
+        if todo and not _budget_low(BACKFILL_RESERVE):
             day = f"{month}-{d:02d}"
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(zip(todo, pool.map(lambda r: _home_repo_day(r, day), todo)))
             for repo, mins in results:
                 if mins is not None:
                     slot[repo] = mins
             _save_history(history)
-        if _budget_low():
+        if _budget_low(BACKFILL_RESERVE):
             break
     now = datetime.now(timezone.utc)
     prev = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
@@ -709,6 +819,7 @@ def _billing_loop():
 
 _sys = {"ts": 0.0, "data": None}
 _forced = set()   # busy slots we already did an on-demand sweep for
+_force_ts = {"ts": 0.0}
 
 
 def _align(runners, runs):
@@ -737,10 +848,13 @@ def collect():
     runners, jobs, missing = _align(runners, runs)
     busy = {r["name"] for r in runners["list"] if r["busy"]}
     _forced.intersection_update(busy)           # slot went idle: allow a future retry
-    if missing - _forced:
+    if missing - _forced and time.time() - _force_ts["ts"] >= FORCE_MIN_INTERVAL:
         # A slot is busy but its job is not in our scan (new job in a repo we
-        # consider quiet): sweep every repo once now instead of waiting.
+        # consider quiet): sweep every repo once now instead of waiting. Home
+        # runners get a new name for every job, so without the interval this
+        # fired on nearly every job start.
         _forced.update(missing)
+        _force_ts["ts"] = time.time()
         runs = get_runs(force_full=True)
         runners, jobs, missing = _align(get_runners(), runs)
     runs = {**runs, "in_progress": jobs}
@@ -754,6 +868,7 @@ def collect():
         _sys["ts"] = now
     return {"ts": now, **_sys["data"], "runners": runners, "runs": runs,
             "unmatched": sorted(missing), "health": get_health(), "billing": _billing["data"],
+            "api": {**_api_stats, "core_left": _rate["left"]},
             "org": ORG, "repos": get_repos()}
 
 
